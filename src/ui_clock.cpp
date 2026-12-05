@@ -823,8 +823,9 @@ int uiClockDrawTime(int x, int y, int h, int hour, int minute, uint16_t col, int
       drawGlyphH(CLOCK_TBIG[d[i]], xx, y, h, col);
       xx += glyphW(CLOCK_TBIG[d[i]]) + gap;
     } else if (g_clockFont == 6) {                  // стиль 7: перекидные карточки
-      drawFlipH(FLIP_SMALL[d[i]], xx, y, h);
-      xx += flipW(FLIP_SMALL[d[i]]) + gap;
+      const FlipGlyph& fg = (h > 110) ? FLIP_BIG[d[i]] : FLIP_SMALL[d[i]];
+      drawFlipH(fg, xx, y, h);
+      xx += flipW(fg) + gap;
     } else {                                        // стили 0-4: сегменты и точки
       drawDigit(xx, y, dw, h, t, d[i], col, C_DIG_OFF);
       xx += dw + gap;

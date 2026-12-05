@@ -39,6 +39,8 @@ void uiBanner(const char* text);
 
 // Иконка погоды вдвое крупнее (как в карточке на главном экране) - для второго экрана
 void uiDrawWeatherIcon2x(const char* code, int x, int y);
+void uiDrawWeatherIcon1x(const char* code, int x, int y);
+void uiDrawWeatherIconScaled(const char* code, int x, int y, int dstW, int dstH);
 
 // Если код иконки - ясная ночь (01n), рисует текущую фазу луны (128x128) по центру области иконки.
 // Возвращает true, если нарисовал (тогда обычную иконку рисовать не нужно).

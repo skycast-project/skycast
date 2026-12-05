@@ -1,4 +1,6 @@
 #include "web_ui.h"
+#include "dashboard.h"
+#include "web_brand.h"
 #include "api_state.h"
 #include <LittleFS.h>
 #include "logo_png.h"
@@ -13,6 +15,7 @@
 #include "ota.h"
 #include "telegram.h"
 #include "wsensors.h"
+#include "transport.h"
 
 static AsyncWebServer server(80);
 static DNSServer dnsServer;
@@ -94,7 +97,7 @@ static String buildPage(const String& notice) {
          ".tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:12px 0}"
          ".tile{display:block;background:#1b2230;border:1px solid #333;border-radius:12px;padding:12px;text-decoration:none;color:#eee}"
          ".tile b{display:block;font-size:15px;color:#fff}.tile span{font-size:12px;color:#9aa7b8}"
-         "</style></head><body><div class='w'><h1><img src='/logo.png' alt='' style='height:44px;vertical-align:middle;margin-right:12px;border-radius:8px'>SKYCAST</h1>");
+         "</style><link rel='stylesheet' href='/style.css'></head><body><div class='wrap'><nav class='nav'><a href='/'>🏠 Дашборд</a></nav><h1><img src='/logo.png' alt='' style='height:44px;vertical-align:middle;margin-right:12px;border-radius:8px'>SKYCAST</h1>");
   h += F("<div class='tiles'>"
          "<a class='tile' href='/settings/integrations'><b>Интеграции</b><span>MQTT, Народмон, пароль</span></a>"
          "<a class='tile' href='/settings/receive'><b>Приём данных</b><span>в бегущую строку</span></a>"
@@ -177,11 +180,6 @@ static String buildPage(const String& notice) {
 
   // --- звук ---
   h += F("<fieldset><legend>Звук</legend>");
-  String rev = "<select name='boardRev'>";
-  rev += String("<option value='11'") + (g_boardV10 ? "" : " selected") + ">V1.1 (GPIO0)</option>";
-  rev += String("<option value='10'") + (g_boardV10 ? " selected" : "") + ">V1.0 (GPIO19)</option></select>";
-  h += row("Ревизия платы ESP32-8048S070", rev);
-  h += "<p class='hint'>Смена ревизии перезапустит станцию. В режиме V1.0 GPIO19 занят звуком, поэтому сенсор отключён. Вернуть V1.1 можно здесь.</p>";
   h += row("Громкость будильника, день (0-21)", numField("volAlarmDay", s.volAlarmDay, 0, 21));
   h += row("Громкость будильника, ночь (0-21)", numField("volAlarmNight", s.volAlarmNight, 0, 21));
   h += row("Автостоп будильника, мин", numField("autoStop", s.alarmAutoStopMin, 1, 60));
@@ -218,6 +216,14 @@ static String buildPage(const String& notice) {
   h += F("<fieldset><legend>Wi-Fi и погода</legend>");
   h += row("Сеть Wi-Fi (SSID)", "<input type='text' name='ssid' value='" + esc(s.wifiSsid) + "'>");
   h += row("Пароль Wi-Fi", "<input type='password' name='pass' placeholder='не менять'>");
+  h += row("Адрес в сети", "<select name='dhcp'>" +
+           String("<option value='1'") + (g_net.dhcp ? " selected" : "") + ">DHCP (авто)</option>" +
+           String("<option value='0'") + (g_net.dhcp ? "" : " selected") + ">Статический</option>" +
+           "</select>");
+  h += row("IP-адрес", "<input type='text' name='ip' value='" + esc(g_net.ip) + "' placeholder='192.168.1.240'>");
+  h += row("Шлюз", "<input type='text' name='gw' value='" + esc(g_net.gw) + "' placeholder='192.168.1.1'>");
+  h += row("Маска", "<input type='text' name='mask' value='" + esc(g_net.mask) + "' placeholder='255.255.255.0'>");
+  h += row("DNS", "<input type='text' name='dns' value='" + esc(g_net.dns) + "' placeholder='192.168.1.1'>");
   h += row("Ключ OpenWeatherMap", "<input type='password' name='owm' placeholder='не менять'>");
 h += row("Источник погоды", "<select name='wxsrc'>" +
     String("<option value='0'") + (s.wxSrc == 0 ? " selected" : "") + ">OpenWeatherMap</option>" +
@@ -314,6 +320,23 @@ static void handleSave(AsyncWebServerRequest* r) {
   if (ssid.length() && ssid != s.wifiSsid) { strlcpy(s.wifiSsid, ssid.c_str(), sizeof(s.wifiSsid)); needRestart = true; }
   String pass = P("pass");
   if (pass.length()) { strlcpy(s.wifiPass, pass.c_str(), sizeof(s.wifiPass)); needRestart = true; }
+
+  if (has("dhcp")) {
+    bool d = I("dhcp", g_net.dhcp ? 1 : 0, 0, 1) != 0;
+    if (d != g_net.dhcp) needRestart = true;
+    g_net.dhcp = d;
+  }
+  {
+    auto setIp = [&](const char* name, char* dst, size_t len) {
+      String v = P(name);
+      v.trim();
+      if (v.length() && v != dst) { strlcpy(dst, v.c_str(), len); needRestart = true; }
+    };
+    setIp("ip", g_net.ip, sizeof(g_net.ip));
+    setIp("gw", g_net.gw, sizeof(g_net.gw));
+    setIp("mask", g_net.mask, sizeof(g_net.mask));
+    setIp("dns", g_net.dns, sizeof(g_net.dns));
+  }
   String owm = P("owm");
   owm.trim();
   if (owm.length()) strlcpy(s.owmKey, owm.c_str(), sizeof(s.owmKey));
@@ -327,11 +350,6 @@ static void handleSave(AsyncWebServerRequest* r) {
   int tz = I("tz", s.tzHours, -12, 14);
   if (tz != s.tzHours) { s.tzHours = tz; needRestart = true; }
 
-  const String rev = P("boardRev");
-  if ((rev == "10" || rev == "11") && g_boardV10 != (rev == "10")) {
-    g_boardV10 = (rev == "10");
-    needRestart = true;
-  }
   settingsSanitize(s);
   g_set = s;
   settingsSave();
@@ -346,7 +364,7 @@ static void handleSave(AsyncWebServerRequest* r) {
             "Через полминуты откройте её адрес снова.</p><script>(function(){var cs=document.querySelectorAll('.card,fieldset');for(var i=0;i<cs.length;i++){var c=cs[i];if(!c.querySelector('input,select,textarea'))continue;var b=document.createElement('button');b.type='submit';b.textContent='Сохранить';b.style.cssText='width:auto;margin-top:10px;padding:5px 12px;font-size:12px;border-radius:6px;border:0;background:#2b6cb0;color:#fff;cursor:pointer';b.onclick=function(ev){var fr=this.closest('form');if(fr&&!fr.id){ev.preventDefault();fr.submit();}};c.appendChild(b);}})();</script></body></html>");
     restartSoon(1500);
   } else {
-    r->redirect("/?ok=1");
+    r->redirect("/settings?ok=1");
   }
 }
 
@@ -372,25 +390,57 @@ void webUiBegin() {
     r->send(res);
   };
   server.on("/api/cmd", HTTP_GET, [](AsyncWebServerRequest* r) {
+    if (!portalActive && !integrationsAuth(r)) return;
     String c = r->hasParam("c") ? r->getParam("c")->value() : String();
     int v = r->hasParam("v") ? r->getParam("v")->value().toInt() : 0;
     int cmd = IG_CMD_NONE;
     if (c == "reboot") cmd = IG_CMD_REBOOT;
     else if (c == "screen") cmd = IG_CMD_SCREEN;
+    else if (c == "weather") cmd = IG_CMD_WEATHER;
+    else if (c == "main") cmd = IG_CMD_MAIN;
+    else if (c == "info") cmd = IG_CMD_INFO;
     else if (c == "home") cmd = IG_CMD_HOME;
     else if (c == "clock") cmd = IG_CMD_CLOCK;
+    else if (c == "clock_wx") cmd = IG_CMD_CLOCK_WX;
+    else if (c == "clock_pro") cmd = IG_CMD_CLOCK_PRO;
+    else if (c == "bus") cmd = IG_CMD_BUS;
     else if (c == "brightness") cmd = IG_CMD_BRIGHT;
     if (cmd == IG_CMD_NONE) { r->send(400, "application/json", "{\"ok\":false,\"error\":\"unknown command\"}"); return; }
     integrationsQueueCommand(cmd, v);
     r->send(200, "application/json", "{\"ok\":true}");
   });
+  server.on("/api/bus", HTTP_POST, [](AsyncWebServerRequest* r) {
+    if (!portalActive && !integrationsAuth(r)) return;
+    auto q = [&](const char* n) -> String {
+      return r->hasParam(n, true) ? r->getParam(n, true)->value() : String();
+    };
+    String s1 = q("s1"), s2 = q("s2"), s3 = q("s3");
+    s1.trim(); s2.trim(); s3.trim();
+    if (!s1.length() && !s2.length() && !s3.length()) {
+      r->send(400, "application/json", "{\"ok\":false,\"error\":\"empty\"}");
+      return;
+    }
+    transportSaveStops(s1.length() ? s1.c_str() : nullptr,
+                       s2.length() ? s2.c_str() : nullptr,
+                       s3.length() ? s3.c_str() : nullptr);
+    transportForceRefresh();
+    r->send(200, "application/json", "{\"ok\":true}");
+  });
   server.on("/api/state", HTTP_GET, [](AsyncWebServerRequest* r) {
+    if (!portalActive && !integrationsAuth(r)) return;
     r->send(200, "application/json", apiStateJson());
   });
   server.on("/logo.png", HTTP_GET, serveLogo);
   server.on("/favicon.ico", HTTP_GET, serveLogo);   // часть браузеров просит его напрямую
   server.on("/favicon.png", HTTP_GET, serveLogo);
-  server.on("/", HTTP_GET, handleRoot);
+  server.on(AsyncURIMatcher::exact("/settings"), HTTP_GET, handleRoot);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
+    if (portalActive) { handleRoot(r); return; }
+    if (integrationsAuth(r)) r->send(200, "text/html; charset=utf-8", DASHBOARD);
+  });
+  server.on("/style.css", HTTP_GET, [](AsyncWebServerRequest* r) { r->send(200, "text/css", STYLE_CSS); });
+  server.on("/pixelhub.jpg", HTTP_GET, [](AsyncWebServerRequest* r) { r->send_P(200, "image/jpeg", pixelhubJpeg, sizeof(pixelhubJpeg)); });
+  server.on("/skycast.jpg", HTTP_GET, [](AsyncWebServerRequest* r) { r->send_P(200, "image/jpeg", skycastJpeg, sizeof(skycastJpeg)); });
   server.on("/save", HTTP_POST, handleSave);
   server.on("/reboot", HTTP_POST, handleReboot);
   integrationsRegisterWeb(server);   // /settings/integrations и /settings/receive

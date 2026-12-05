@@ -94,8 +94,19 @@ extern uint32_t g_secColor;       // секунды
 static const char* const CLOCK_LAYOUT_NAMES[CLOCK_LAYOUT_COUNT] = {"1", "2"};
 extern uint8_t g_clockLayout;
 
+// Сетевые настройки: DHCP или статический адрес (задаётся в веб-интерфейсе)
+struct NetCfg {
+  bool dhcp = true;
+  char ip[16]   = "";
+  char gw[16]   = "";
+  char mask[16] = "255.255.255.0";
+  char dns[16]  = "";
+};
+extern NetCfg g_net;
+bool netApplyConfig();   // вызвать до WiFi.begin(): применить статический IP
+bool netParseIp(const char* s, uint32_t& out);
+
 void settingsSanitize(Settings& s);   // привести значения к допустимым
-extern bool g_boardV10;
 void settingsLoad();
 void settingsSave();
 

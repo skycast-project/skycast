@@ -294,7 +294,7 @@ static String buildPage(const String& notice) {
        ".cb{display:flex;align-items:center;gap:10px;margin:8px 0}input[type=checkbox]{width:22px;height:22px}"
        "button{width:100%;padding:14px;border:0;border-radius:8px;background:#0ac;color:#fff;font-size:17px;margin:10px 0}"
        ".hint{color:#999;font-size:13px}.ok{background:#1d4d2b;border-radius:8px;padding:10px;margin:10px 0}.old{color:#f88}"
-       "code{background:#222;padding:2px 5px;border-radius:4px}</style></head><body><div class=\"wrap\">"
+       "code{background:#222;padding:2px 5px;border-radius:4px}</style><link rel='stylesheet' href='/style.css'></head><body><div class=\"wrap\">"
        "<p><a href=\"/\">Главная</a> &nbsp; <a href=\"/settings/integrations\">Интеграции</a> &nbsp; <a href=\"/settings/receive\">Приём данных</a></p>"
        "<h1><img src='/logo.png' alt='' style='height:34px;vertical-align:middle;margin-right:10px;border-radius:6px'>Датчики по Wi-Fi</h1>";
   if (notice.length()) h += "<div class=\"ok\">" + notice + "</div>";

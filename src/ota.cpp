@@ -10,7 +10,7 @@ static const char* PAGE_HEAD =
   "<title>Обновление прошивки</title><style>body{font-family:sans-serif;background:#111;color:#eee;padding:16px;max-width:560px;margin:0 auto}"
   "a{color:#5ac8fa}button{width:100%;padding:14px;border:0;border-radius:8px;background:#0ac;color:#fff;font-size:17px;margin:14px 0}"
   "input[type=file]{width:100%;margin:10px 0}.hint{color:#999;font-size:13px}.err{background:#5a1d1d;border-radius:8px;padding:10px}"
-  ".ok{background:#1d4d2b;border-radius:8px;padding:10px}</style></head><body><p><a href=\"/\">Главная</a></p><h1><img src='/logo.png' alt='' style='height:34px;vertical-align:middle;margin-right:10px;border-radius:6px'>Обновление прошивки</h1>";
+  ".ok{background:#1d4d2b;border-radius:8px;padding:10px}</style><link rel='stylesheet' href='/style.css'></head><body><p><a href=\"/\">Главная</a></p><h1><img src='/logo.png' alt='' style='height:34px;vertical-align:middle;margin-right:10px;border-radius:6px'>Обновление прошивки</h1>";
 
 static void restartSoon(uint32_t ms) {
   xTaskCreate([](void* p) {

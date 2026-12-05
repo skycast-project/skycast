@@ -202,6 +202,9 @@ static void mqttOnMessage(char *topic, uint8_t *payload, unsigned int len) {
       else if (what == "screen") g_cmdPending = IG_CMD_SCREEN;
       else if (what == "home")   g_cmdPending = IG_CMD_HOME;
       else if (what == "clock")  g_cmdPending = IG_CMD_CLOCK;
+      else if (what == "clock_wx") g_cmdPending = IG_CMD_CLOCK_WX;
+      else if (what == "clock_pro") g_cmdPending = IG_CMD_CLOCK_PRO;
+      else if (what == "bus")       g_cmdPending = IG_CMD_BUS;
       else if (what == "brightness") {
         int b = v.toInt();
         if (b < 5) b = 5;
@@ -597,6 +600,24 @@ static void mqttPublishControls(const IntegrationsConfig &c, const String &base)
   String p5 = "{\"name\":\"Большие часы\",\"uniq_id\":\"sky_" + mac + "_clockscreen\",\"ic\":\"mdi:clock-outline\","
               "\"cmd_t\":\"" + base + "/cmd/clock\"," + dev + "}";
   g_mqtt.publish(t5.c_str(), (const uint8_t*)p5.c_str(), p5.length(), true);
+  g_mqtt.loop();
+
+  String t6 = "homeassistant/button/skycast_" + mac + "/clock_wx_screen/config";
+  String p6 = "{\"name\":\"Часы и прогноз\",\"uniq_id\":\"sky_" + mac + "_clockwxscreen\",\"ic\":\"mdi:clock-time-four-outline\","
+              "\"cmd_t\":\"" + base + "/cmd/clock_wx\"," + dev + "}";
+  g_mqtt.publish(t6.c_str(), (const uint8_t*)p6.c_str(), p6.length(), true);
+  g_mqtt.loop();
+
+  String t7 = "homeassistant/button/skycast_" + mac + "/clock_pro_screen/config";
+  String p7 = "{\"name\":\"Метеостанция PRO\",\"uniq_id\":\"sky_" + mac + "_clockproscreen\",\"ic\":\"mdi:view-dashboard-outline\","
+              "\"cmd_t\":\"" + base + "/cmd/clock_pro\"," + dev + "}";
+  g_mqtt.publish(t7.c_str(), (const uint8_t*)p7.c_str(), p7.length(), true);
+  g_mqtt.loop();
+
+  String t8 = "homeassistant/button/skycast_" + mac + "/bus_screen/config";
+  String p8 = "{\"name\":\"Транспорт\",\"uniq_id\":\"sky_" + mac + "_busscreen\",\"ic\":\"mdi:bus-clock\","
+              "\"cmd_t\":\"" + base + "/cmd/bus\"," + dev + "}";
+  g_mqtt.publish(t8.c_str(), (const uint8_t*)p8.c_str(), p8.length(), true);
   g_mqtt.loop();
 
   String t3 = "homeassistant/number/skycast_" + mac + "/brightness/config";
@@ -1248,7 +1269,7 @@ static String pageStart(const char *title, const String &notice) {
        ".checkbox-row{display:flex;align-items:center;gap:10px;margin:8px 0}input[type=checkbox]{width:22px;height:22px}"
        "button{width:100%;padding:14px;border:0;border-radius:8px;background:#0ac;color:#fff;font-size:17px;margin:10px 0}"
        ".hint{color:#999;font-size:13px}.ok{background:#1d4d2b;border-radius:8px;padding:10px;margin:10px 0}"
-       "</style></head><body><div class=\"wrap\"><div class=\"nav\"><a href=\"/\">Главная</a>"
+       "</style><link rel='stylesheet' href='/style.css'></head><body><div class=\"wrap\"><div class=\"nav\"><a href=\"/\">Главная</a>"
        "<a href=\"/settings/integrations\">Интеграции</a><a href=\"/settings/receive\">Приём данных</a></div><h1><img src='/logo.png' alt='' style='height:34px;vertical-align:middle;margin-right:10px;border-radius:6px'>";
   h += title;
   h += "</h1>";

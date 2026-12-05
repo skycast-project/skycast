@@ -582,6 +582,56 @@ void uiPreviewIcon(const tImage* im, int x, int y, const char* code, uint8_t sty
   drawIcon1x(im, x, y, code, (int)style);
 }
 
+// Иконка погоды 1:1 (110x64) тем же конвейером заливки/цветов, что на главном экране
+void uiDrawWeatherIcon1x(const char* code, int x, int y) {
+  const tImage* im = iconByCode(code);
+  if (!im) return;
+  drawIcon1x(im, x, y, code);
+}
+
+// Иконка погоды с масштабированием (до 2x) и билинейным сглаживанием тем же конвейером, что drawIcon2x
+void uiDrawWeatherIconScaled(const char* code, int x, int y, int dstW, int dstH) {
+  const tImage* im = iconByCode(code);
+  if (!im || !im->data || dstW <= 0 || dstH <= 0) return;
+  const int W = im->width, H = im->height;
+  if (dstW == W && dstH == H) { drawIcon1x(im, x, y, code); return; }
+  if (dstW > W * 2 || dstH > H * 2) { drawIcon1x(im, x, y, code); return; }
+  if (!bigBuf) bigBuf = (uint16_t*)heap_caps_malloc(W * 2 * H * 2 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!bigBuf || !buildFilledIcon(im, code, !iconsStylePainted(g_iconStyle))) { drawIcon1x(im, x, y, code); return; }
+
+  const float sxStep = (float)W / (float)dstW;
+  const float syStep = (float)H / (float)dstH;
+  for (int dy = 0; dy < dstH; dy++) {
+    float sy = (dy + 0.5f) * syStep - 0.5f;
+    int y0 = (int)floorf(sy);
+    float fy = sy - y0;
+    int ya = y0 < 0 ? 0 : (y0 > H - 1 ? H - 1 : y0);
+    int yb = y0 + 1 < 0 ? 0 : (y0 + 1 > H - 1 ? H - 1 : y0 + 1);
+    for (int dx = 0; dx < dstW; dx++) {
+      float sx = (dx + 0.5f) * sxStep - 0.5f;
+      int x0 = (int)floorf(sx);
+      float fx = sx - x0;
+      int xa = x0 < 0 ? 0 : (x0 > W - 1 ? W - 1 : x0);
+      int xb = x0 + 1 < 0 ? 0 : (x0 + 1 > W - 1 ? W - 1 : x0 + 1);
+
+      const uint8_t* p00 = &rgba1x[(ya * W + xa) * 3];
+      const uint8_t* p10 = &rgba1x[(ya * W + xb) * 3];
+      const uint8_t* p01 = &rgba1x[(yb * W + xa) * 3];
+      const uint8_t* p11 = &rgba1x[(yb * W + xb) * 3];
+
+      float w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      int r = (int)(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 0.5f);
+      int g = (int)(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 0.5f);
+      int b = (int)(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 0.5f);
+      bigBuf[dy * dstW + dx] = RGB16(r, g, b);
+    }
+  }
+  bool oldSwap = gfx.getSwapBytes();
+  gfx.setSwapBytes(true);
+  gfx.pushImage(x, y, dstW, dstH, bigBuf);
+  gfx.setSwapBytes(oldSwap);
+}
+
 // ---------- шапка: город и дата ----------
 // Значок шестерёнки: нажатие в шапке слева открывает настройки
 static void drawHomeBlock();

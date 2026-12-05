@@ -353,6 +353,7 @@ int weatherFetchPressureHistory(float* out, int maxN) {
   return 0;
 }
 
+
 bool weatherUpdate(Weather& w, String& err) {
   if (g_set.wxSrc == 1) { String e; bool ok = fetchPirateWeather(w, e); err = e; return ok; }
   String e1, e2;

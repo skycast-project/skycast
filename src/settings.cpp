@@ -3,10 +3,10 @@
 #include "lgfx_crowpanel.h"   // PIN_BL
 #include "pins.h"              // BL_DUTY_MIN
 #include <Preferences.h>
+#include <WiFi.h>
 #include "icons.h"            // наборы иконок (значение хранится отдельным ключом NVS)
 
 Settings g_set;
-bool g_boardV10 = false;
 uint8_t g_clockFont = 0;
 uint8_t g_clockLayout = 1;   // по умолчанию - дата сверху
 uint8_t g_iconStyle = 0;     // набор иконок: 0 - мультяшный (см. icons.h)
@@ -19,6 +19,43 @@ uint8_t g_textFont = 0;      // шрифт бегущей строки
 
 static const char* NVS_NS  = "wxstation";
 static const char* NVS_KEY = "set";
+
+NetCfg g_net;
+
+bool netParseIp(const char* s, uint32_t& out) {
+  if (!s || !*s) return false;
+  unsigned a, b, c, d;
+  char tail;
+  if (sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) return false;
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  out = ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | d;
+  return true;
+}
+
+bool netApplyConfig() {
+  if (g_net.dhcp) return true;
+  auto parse = [](const char* s, IPAddress& out) -> bool {
+    unsigned a, b, c, d;
+    char tail;
+    if (!s || !*s) return false;
+    if (sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    out = IPAddress((uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d);
+    return true;
+  };
+
+  IPAddress ip, gw, mask, dns;
+  if (!parse(g_net.ip, ip)) return false;           // без корректного IP статический режим не включаем
+  bool hasGw = parse(g_net.gw, gw);
+  bool hasMask = parse(g_net.mask, mask);
+  bool hasDns = parse(g_net.dns, dns);
+  if (!hasMask) mask = IPAddress(255, 255, 255, 0);
+  WiFi.config(ip, hasGw ? gw : IPAddress(0, 0, 0, 0), mask,
+              hasDns ? dns : IPAddress(0, 0, 0, 0));
+  Serial.printf("net: static %s gw %s mask %s\n", ip.toString().c_str(),
+                hasGw ? gw.toString().c_str() : "-", mask.toString().c_str());
+  return true;
+}
 
 static uint8_t clampU8(int v, int lo, int hi) { return (uint8_t)(v < lo ? lo : (v > hi ? hi : v)); }
 
@@ -61,7 +98,6 @@ void settingsLoad() {
   g_set = def;
   Preferences p;
   if (!p.begin(NVS_NS, true)) return;
-  g_boardV10 = p.getBool("boardV10", false);
   g_clockFont = p.getUChar("clkfont", 0);
   if (g_clockFont >= CLOCK_FONT_COUNT) g_clockFont = 0;
   g_clockLayout = p.getUChar("clklay", 1);
@@ -75,6 +111,15 @@ void settingsLoad() {
   g_secColor = p.getUInt("scol", SEC_COLOR_DEFAULT) & 0xFFFFFF;
   g_textFont = p.getUChar("txtfont", 0);
   if (g_textFont >= TEXT_FONT_COUNT) g_textFont = 0;
+  g_net.dhcp = p.getUChar("dhcp", 1) != 0;
+  String sIp = p.getString("ip", "");
+  String sGw = p.getString("gw", "");
+  String sMask = p.getString("mask", "255.255.255.0");
+  String sDns = p.getString("dns", "");
+  strlcpy(g_net.ip, sIp.c_str(), sizeof(g_net.ip));
+  strlcpy(g_net.gw, sGw.c_str(), sizeof(g_net.gw));
+  if (sMask.length()) strlcpy(g_net.mask, sMask.c_str(), sizeof(g_net.mask));
+  strlcpy(g_net.dns, sDns.c_str(), sizeof(g_net.dns));
   if (p.getBytesLength(NVS_KEY) == sizeof(Settings)) {
     Settings tmp;
     p.getBytes(NVS_KEY, &tmp, sizeof(tmp));
@@ -86,7 +131,6 @@ void settingsLoad() {
 void settingsSave() {
   Preferences p;
   if (!p.begin(NVS_NS, false)) return;
-  p.putBool("boardV10", g_boardV10);
   p.putBytes(NVS_KEY, &g_set, sizeof(g_set));
   p.putUChar("clkfont", g_clockFont);
   p.putUChar("clklay", g_clockLayout);
@@ -97,6 +141,11 @@ void settingsSave() {
   p.putUInt("mcol", g_monthColor);
   p.putUInt("scol", g_secColor);
   p.putUChar("txtfont", g_textFont);
+  p.putUChar("dhcp", g_net.dhcp ? 1 : 0);
+  p.putString("ip", g_net.ip);
+  p.putString("gw", g_net.gw);
+  p.putString("mask", g_net.mask);
+  p.putString("dns", g_net.dns);
   p.end();
 }
 

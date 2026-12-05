@@ -2,7 +2,6 @@
 #include <SPI.h>
 #include <SD.h>
 #include "pins.h"
-#include "settings.h"
 
 // ============================================================
 // ОБЪЕДИНЁННЫЙ движок на schreibfaul1/ESP32-audioI2S.
@@ -22,7 +21,6 @@ Audio audio;
 // рабочем тесте на плате информера. Пины задаются в pins.h.
 static SPIClass sdSPI(FSPI);
 
-static bool audioReady = false;
 static bool sdOk = false;
 static AudioEventCallback externalCallback = nullptr;
 
@@ -38,7 +36,7 @@ void setAudioEventCallback(AudioEventCallback cb) {
   externalCallback = cb;
 }
 
-void initAudio() {
+bool initAudio() {
   // Подтяжка MISO к 3.3V - без неё линия может "плавать", и карта не
   // отвечает на первую команду (в логе: sdWait Wait Failed /
   // GO_IDLE_STATE failed). В рабочем тесте эта строка была.
@@ -57,45 +55,26 @@ void initAudio() {
 
   Audio::audio_info_callback = onAudioInfo;
 
-  const int bclk = g_boardV10 ? I2S_BCLK_V10_PIN : I2S_BCLK_V11_PIN;
-  Serial.printf("I2S BCLK: GPIO%d\n", bclk);
-  audioReady = audio.setPinout(bclk, I2S_LRC_PIN, I2S_DOUT_PIN);
-  if (!audioReady) {
-    Serial.println("Ошибка инициализации аудиовыхода I2S");
-    return;
-  }
+  audio.setPinout(I2S_BCLK_PIN, I2S_LRC_PIN, I2S_DOUT_PIN);
   audio.setVolume(15); // 0...21, стартовая громкость по умолчанию
 
+  return sdOk;
 }
 
-static String fileError;
-
-const String& audioFileError() { return fileError; }
-
-bool playAudioFile(const String &path) {
-  fileError = "";
-  if (!audioReady) {
-    fileError = "Ошибка I2S";
-    Serial.println("Аудиовыход I2S недоступен");
-    return false;
-  }
+void playAudioFile(const String &path) {
   if (!sdOk) {
-    fileError = "Нет SD-карты";
     Serial.println("❌ Нет SD-карты - звук будильника не воспроизвести: " + path);
-    return false;
+    return;
   }
   // connecttoFS сама останавливает то, что играло раньше (файл или поток).
   if (!audio.connecttoFS(SD, path.c_str())) {
-    fileError = "Ошибка файла " + path;
     Serial.println("❌ Не удалось открыть/распознать файл на SD: " + path);
-    return false;
+  } else {
+    Serial.println("🔊 Играю с SD: " + path);
   }
-  Serial.println("🔊 Играю с SD: " + path);
-  return true;
 }
 
 bool connectToStream(const String &url) {
-  if (!audioReady) return false;
   bool ok = audio.connecttohost(url.c_str());
   if (!ok) {
     Serial.println("❌ Не удалось подключиться к потоку: " + url);
@@ -104,17 +83,17 @@ bool connectToStream(const String &url) {
 }
 
 void setAudioVolume(uint8_t volume) {
-  if (audioReady) audio.setVolume(volume); // библиотека сама ограничивает диапазоном 0..21
+  audio.setVolume(volume); // библиотека сама ограничивает диапазоном 0..21
 }
 
 void stopAudio() {
-  if (audioReady) audio.stopSong();
+  audio.stopSong();
 }
 
 bool isAudioPlaying() {
-  return audioReady && audio.isRunning();
+  return audio.isRunning();
 }
 
 void audioLoop() {
-  if (audioReady) audio.loop();
+  audio.loop();
 }

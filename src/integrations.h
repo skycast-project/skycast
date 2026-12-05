@@ -92,7 +92,13 @@ void integrationsSetWeatherEx(float feels, int clouds, int windDeg, float tmin, 
 #define IG_CMD_SCREEN  2
 #define IG_CMD_BRIGHT  3
 #define IG_CMD_HOME    4
-#define IG_CMD_CLOCK   5
+#define IG_CMD_CLOCK    5
+#define IG_CMD_CLOCK_WX 6
+#define IG_CMD_CLOCK_PRO 7
+#define IG_CMD_BUS       8
+#define IG_CMD_MAIN      9
+#define IG_CMD_INFO     10
+#define IG_CMD_WEATHER  11
 // arg - значение для IG_CMD_BRIGHT (яркость в процентах), можно nullptr
 int integrationsTakeCommand(int* arg = nullptr);
 

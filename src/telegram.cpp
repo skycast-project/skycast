@@ -858,7 +858,7 @@ static String buildPage(const String& notice, bool isErr) {
        "button.alt{background:#333}"
        ".hint{color:#999;font-size:13px}.ok{background:#1d4d2b;border-radius:8px;padding:10px;margin:10px 0}"
        ".err{background:#5a1d1d;border-radius:8px;padding:10px;margin:10px 0}"
-       "code{background:#222;padding:2px 5px;border-radius:4px}</style></head><body><div class=\"wrap\">"
+       "code{background:#222;padding:2px 5px;border-radius:4px}</style><link rel='stylesheet' href='/style.css'></head><body><div class=\"wrap\">"
        "<p><a href=\"/\">Главная</a> &nbsp; <a href=\"/settings/integrations\">Интеграции</a> &nbsp; "
        "<a href=\"/settings/sensors\">Датчики</a></p><h1><img src='/logo.png' alt='' style='height:34px;vertical-align:middle;margin-right:10px;border-radius:6px'>Telegram</h1>";
   if (notice.length()) h += String("<div class=\"") + (isErr ? "err" : "ok") + "\">" + notice + "</div>";

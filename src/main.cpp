@@ -20,6 +20,9 @@
 #include "ui.h"
 #include "ui_boot.h"
 #include "ui_clock.h"
+#include "ui_clock_wx.h"
+#include "ui_clock_pro.h"
+#include "transport.h"
 #include "ui_info.h"
 #include "ui_anim.h"
 #include "moon.h"
@@ -32,7 +35,7 @@
 
 LGFX gfx;
 
-enum Mode { MODE_MAIN, MODE_CLOCK, MODE_HOME, MODE_INFO };
+enum Mode { MODE_MAIN, MODE_CLOCK, MODE_CLOCK_WX, MODE_CLOCK_PRO, MODE_HOME, MODE_INFO, MODE_BUS };
 static Mode     mode = MODE_MAIN;
 
 static Weather  wx;
@@ -54,7 +57,24 @@ static void setFooter(const char* msg, bool err) {
 static bool connectWifi(uint32_t timeoutMs) {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.setTxPower(WIFI_POWER_11dBm);   // как WIFI_TX_POWER 10 в MiniWebRadio: меньше просадка питания и мерцание экрана
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+
+  // Статический адрес: если не удалось подключиться за 20 с - откат на DHCP,
+  // чтобы станция не осталась без сети из-за неверных настроек.
+  bool staticCfg = (!g_net.dhcp && g_net.ip[0] && netApplyConfig());
+  if (staticCfg) {
+    Serial.printf("net: static %s gw %s mask %s\n", g_net.ip, g_net.gw, g_net.mask);
+    WiFi.begin(g_set.wifiSsid, g_set.wifiPass);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(200);
+    if (WiFi.status() == WL_CONNECTED) { delay(1500); return true; }   // дать lwIP устояться
+    Serial.println("net: static failed, fallback to DHCP");
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);      // сбрасывает статическую конфигурацию netif
+    delay(400);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+  }   // как WIFI_TX_POWER 10 в MiniWebRadio: меньше просадка питания и мерцание экрана
   WiFi.begin(g_set.wifiSsid, g_set.wifiPass);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) delay(200);
@@ -105,6 +125,12 @@ static void restoreScreen() {
   } else if (mode == MODE_CLOCK) {
     uiClockOpen();
     if (wx.hasCur || wx.dayCount) uiClockSetWeather(wx);
+  } else if (mode == MODE_CLOCK_WX) {
+    uiClockWxOpen();
+  } else if (mode == MODE_CLOCK_PRO) {
+    uiClockProOpen();
+  } else if (mode == MODE_BUS) {
+    transportDraw();
   } else if (mode == MODE_INFO) {
     uiInfoSetWeather(wx);
     uiInfoOpen();
@@ -129,6 +155,18 @@ static void setMode(Mode m) {
 // ---------------------------------------------------------------------------
 String apiStateJson() {
   JsonDocument d;
+  JsonObject display = d["display"].to<JsonObject>();
+  display["mode"] = (int)mode;
+  display["brightness"] = g_set.brDay;
+  display["city"] = g_set.city;
+  display["zone"] = g_set.tzHours;
+  display["mqtt"] = integrationsMqttStatus();
+  display["epoch"] = (long)time(nullptr);
+  display["ssid"] = WiFi.SSID();
+  display["rssi"] = WiFi.RSSI();
+  display["ip"] = WiFi.localIP().toString();
+  display["dhcp"] = g_net.dhcp;
+  display["static_ip"] = g_net.ip;
   d["station"] = "SKYCAST";
   d["version"] = "1.0.0";
   d["uptime_s"] = (uint32_t)(millis() / 1000UL);
@@ -192,6 +230,8 @@ String apiStateJson() {
     o["age_s"] = age / 1000UL;
   }
 
+  transportFillState(d);
+
   String out;
   serializeJson(d, out);
   return out;
@@ -207,10 +247,11 @@ void setup() {
   loadIntegrationsConfig();   // MQTT / Народмон / пароль веб-настроек (NVS, свой раздел)
   telegramInit();             // токен бота и чат (NVS, свой раздел)
   initSensor();
+  static const char* const kBusStops[] = {"Микрорайон Промышленный", "Р-Фарм"};
+  transportBegin(kBusStops, 2);   // остановки транспорта
   uiAnimInit();
   moonInit();          // анимированные иконки из LittleFS (если залит набор)           // BME280/BMP280 (если заданы пины в pins.h)
-  if (g_boardV10) gfx._panel.setTouch(nullptr);  // GPIO19 is reserved for I2S on V1.0.
-  initAudio();
+  initAudio();            // SD + PCM5102; без SD будильник молчит, остальное работает
 
   gfx.init();
   gfx.setRotation(LCD_ROTATION);
@@ -269,48 +310,6 @@ void loop() {
 
   // ---------- экран настроек ----------
   static uint32_t lastTouch = 0;
-  static uint32_t lastScheduleTick = 0;
-  if (now - lastScheduleTick >= 1000) {
-    lastScheduleTick = now;
-    tm t;
-    if (getLocalTime(&t, 0)) {
-      alarmTick(t);
-      chimeTick(t);
-    }
-  }
-
-  // ---------- сработавший будильник: показываем экран, касание выключает ----------
-  static bool alarmShown = false;
-  bool alarmNow = alarmIsActive();
-  if (alarmNow != alarmShown) {
-    alarmShown = alarmNow;
-    if (alarmNow) {
-      if (inSettings) {
-        settingsSave();
-        inSettings = false;
-      }
-      int h, m;
-      alarmInfo(h, m);
-      uiAlarmShow(h, m);
-      lastTouch = now;
-      brightnessSetPercent(g_set.brDay);   // разбудить - экран на дневную яркость
-      telegramNotifyAlarm(h, m);
-    } else {
-      brightnessAuto();
-      restoreScreen();
-      lastTouch = millis();
-    }
-  }
-  if (alarmNow) {
-    int32_t ax, ay;
-    if (gfx.getTouch(&ax, &ay) && now - lastTouch > 800) {
-      lastTouch = now;
-      alarmStop();
-    }
-    delay(2);
-    return;
-  }
-
   if (inSettings) {
     if (!uiSettingsLoop()) {
       inSettings = false;
@@ -335,11 +334,28 @@ void loop() {
       settingsSave();
       setFooter("Яркость из Home Assistant", false);
     } else if (cmd == IG_CMD_SCREEN) {
-      setMode(mode == MODE_INFO ? MODE_MAIN : MODE_INFO);
+      if (mode == MODE_MAIN) setMode(MODE_INFO);
+      else if (mode == MODE_INFO) setMode(MODE_CLOCK);
+      else if (mode == MODE_CLOCK) setMode(MODE_CLOCK_WX);
+      else if (mode == MODE_CLOCK_WX) setMode(MODE_CLOCK_PRO);
+      else if (mode == MODE_CLOCK_PRO) setMode(MODE_BUS);
+      else setMode(MODE_MAIN);
+    } else if (cmd == IG_CMD_WEATHER) {
+      nextFetch = now;
+    } else if (cmd == IG_CMD_MAIN) {
+      setMode(MODE_MAIN);
+    } else if (cmd == IG_CMD_INFO) {
+      setMode(MODE_INFO);
     } else if (cmd == IG_CMD_HOME) {
       setMode(MODE_HOME);
     } else if (cmd == IG_CMD_CLOCK) {
       setMode(MODE_CLOCK);
+    } else if (cmd == IG_CMD_CLOCK_WX) {
+      setMode(MODE_CLOCK_WX);
+    } else if (cmd == IG_CMD_CLOCK_PRO) {
+      setMode(MODE_CLOCK_PRO);
+    } else if (cmd == IG_CMD_BUS) {
+      setMode(MODE_BUS);
     } else if (cmd == IG_CMD_REBOOT) {
       setFooter("Перезагрузка по команде Home Assistant", false);
       delay(700);
@@ -373,8 +389,39 @@ void loop() {
       if (g_set.clockAtNight && !alarmIsActive()) setMode(n ? MODE_CLOCK : MODE_MAIN);
     }
 
+    tm t;
+    if (getLocalTime(&t, 0)) {
+      alarmTick(t);
+      chimeTick(t);
+    }
   }
 
+  // ---------- сработавший будильник: показываем экран, касание выключает ----------
+  static bool alarmShown = false;
+  bool alarmNow = alarmIsActive();
+  if (alarmNow != alarmShown) {
+    alarmShown = alarmNow;
+    if (alarmNow) {
+      int h, m;
+      alarmInfo(h, m);
+      uiAlarmShow(h, m);
+      brightnessSetPercent(g_set.brDay);   // разбудить - экран на дневную яркость
+      telegramNotifyAlarm(h, m);
+    } else {
+      brightnessAuto();
+      restoreScreen();
+      lastTouch = millis();
+    }
+  }
+  if (alarmNow) {
+    int32_t ax, ay;
+    if (gfx.getTouch(&ax, &ay) && now - lastTouch > 800) {
+      lastTouch = now;
+      alarmStop();
+    }
+    delay(2);
+    return;
+  }
 
   // диагностика набора иконок (один раз)
   static bool animMsg = false;
@@ -404,6 +451,98 @@ void loop() {
   } else if (mode == MODE_CLOCK) {
     tm t;
     uiClockTick(getLocalTime(&t, 0) ? &t : nullptr);   // сам ограничивает частоту
+  } else if (mode == MODE_CLOCK_WX) {
+    tm t;
+    bool haveTime = getLocalTime(&t, 0);
+    ClockWxExtra extra;
+
+    // Комнатный датчик (тем же приоритетом, что на втором экране и в шапке)
+    float ht = NAN, hh = NAN, t0 = NAN, h0 = NAN, p0 = NAN;
+    if (wsensorsPick(wsensorsSrc(0), t0, h0, p0)) ht = t0;
+    if (wsensorsPick(wsensorsSrc(1), t0, h0, p0)) hh = h0;
+    if (isnan(ht) || isnan(hh)) {
+      float a = NAN, b = NAN, c = NAN;
+      if (wsensorsHome(a, b, c) || wsensorsMain(a, b, c)) {
+        if (isnan(ht)) ht = a;
+        if (isnan(hh)) hh = b;
+      }
+    }
+    if (isnan(ht) && detectedSensor != SensorType::NONE && sensorFresh()) {
+      ht = homeTemp;
+      hh = homeHumidity;
+    }
+    if (isfinite(ht)) {
+      extra.hasHome  = true;
+      extra.homeTemp = ht;
+      extra.homeHum  = isfinite(hh) ? (int)lroundf(hh) : 0;
+    }
+
+    // Уличный датчик (как на главном экране: Wi-Fi или MQTT)
+    float ot = NAN, oh = NAN, op = NAN;
+    if (integrationsMainSource(MAIN_VAL_TEMP) == MAIN_SRC_WIFI) {
+      if (wsensorsMain(ot, oh, op) && isfinite(ot)) {
+        extra.hasOut  = true;
+        extra.outTemp = ot;
+      }
+    } else if (integrationsMainMqtt(MAIN_VAL_TEMP, ot)) {
+      extra.hasOut  = true;
+      extra.outTemp = ot;
+    }
+
+    uiClockWxTick(haveTime ? &t : nullptr, wx, extra);
+  } else if (mode == MODE_CLOCK_PRO) {
+    tm t;
+    bool haveTime = getLocalTime(&t, 0);
+    ClockProExtra extra;
+
+    // Комнатный датчик (тем же приоритетом, что на втором экране и в шапке)
+    float ht = NAN, hh = NAN, t0 = NAN, h0 = NAN, p0 = NAN;
+    if (wsensorsPick(wsensorsSrc(0), t0, h0, p0)) ht = t0;
+    if (wsensorsPick(wsensorsSrc(1), t0, h0, p0)) hh = h0;
+    if (isnan(ht) || isnan(hh)) {
+      float a = NAN, b = NAN, c = NAN;
+      if (wsensorsHome(a, b, c) || wsensorsMain(a, b, c)) {
+        if (isnan(ht)) ht = a;
+        if (isnan(hh)) hh = b;
+      }
+    }
+    if (isnan(ht) && detectedSensor != SensorType::NONE && sensorFresh()) {
+      ht = homeTemp;
+      hh = homeHumidity;
+    }
+    if (isfinite(ht)) {
+      extra.hasHome  = true;
+      extra.homeTemp = ht;
+      extra.homeHum  = isfinite(hh) ? (int)lroundf(hh) : 0;
+    }
+
+    // Уличный датчик (Wi-Fi или MQTT)
+    float ot = NAN, oh = NAN, op = NAN;
+    if (integrationsMainSource(MAIN_VAL_TEMP) == MAIN_SRC_WIFI) {
+      if (wsensorsMain(ot, oh, op) && isfinite(ot)) {
+        extra.hasOut  = true;
+        extra.outTemp = ot;
+      }
+    } else if (integrationsMainMqtt(MAIN_VAL_TEMP, ot)) {
+      extra.hasOut  = true;
+      extra.outTemp = ot;
+    }
+
+    snprintf(extra.ipStr, sizeof(extra.ipStr), "%s", WiFi.localIP().toString().c_str());
+    if (haveTime) {
+      const time_t refNew = 947182440;  // 2000-01-06 18:14 UTC
+      const double synodic = 29.530588853;
+      double days = (double)(time(nullptr) - refNew) / 86400.0;
+      double phase = fmod(days / synodic, 1.0);
+      if (phase < 0) phase += 1.0;
+      int cnt = moonCount();
+      extra.moonPhaseIdx = cnt > 0 ? (int)lround((phase + 0.5) * (double)cnt) % cnt : 0;
+      double illum = (1.0 - cos(2.0 * M_PI * phase)) / 2.0;
+      extra.moonPct = (int)(illum * 100.0 + 0.5);
+    }
+    uiClockProTick(haveTime ? &t : nullptr, wx, extra);
+  } else if (mode == MODE_BUS) {
+    transportTick(now, true);
   } else if (mode == MODE_INFO) {
     tm t;
     uiInfoTick(getLocalTime(&t, 0) ? &t : nullptr);
@@ -423,6 +562,8 @@ void loop() {
     }
   }
 
+  if (mode != MODE_BUS) transportTick(now, false);   // фоновый опрос транспорта для /api/state (без перерисовки экрана)
+
   // ---------- касание ----------
   int32_t tx, ty;
   if (gfx.getTouch(&tx, &ty) && now - lastTouch > 800u) {
@@ -432,22 +573,34 @@ void loop() {
       if (uiHomeTouch(tx, ty)) setMode(MODE_MAIN);   // шапка - назад, остальное - показатель/период
     } else if (mode == MODE_CLOCK) {
       setMode(MODE_MAIN);                      // касание в любом месте - обратно на главный экран
+    } else if (mode == MODE_CLOCK_WX) {
+      setMode(MODE_MAIN);                      // касание в любом месте - обратно на главный экран
+    } else if (mode == MODE_CLOCK_PRO) {
+      setMode(MODE_MAIN);                      // касание в любом месте - обратно на главный экран
+    } else if (mode == MODE_BUS) {
+      setMode(MODE_MAIN);                      // касание в любом месте - обратно на главный экран
     } else if (mode == MODE_INFO) {
       setMode(MODE_MAIN);                      // касание в любом месте - обратно на главный экран
     } else if (ty >= 440) {
       setMode(MODE_HOME);                      // касание подвала - экран "Дома" (датчик и графики)
+    } else if (ty >= 250 && ty < 440) {
+      setMode(MODE_CLOCK_WX);                  // касание полосы прогноза - крупные часы + прогноз на 5 дней
+    } else if (ty < 96 && tx < 396) {
+      setMode(MODE_BUS);                       // шапка слева (город/дата) - экран «Транспорт»
     } else if (ty < 96 && tx >= 396 && tx < 556) {
-    setMode(MODE_HOME);                      // показания «Дома» - экран «Дома»
-  } else if (ty < 96 && tx >= 556 && tx < 604) {
+      setMode(MODE_HOME);                      // показания «Дома» - экран «Дома»
+    } else if (ty < 96 && tx >= 556 && tx < 604) {
       uiSettingsOpen();                        // шестерёнка в шапке слева
       inSettings = true;
       return;
     } else if (ty < 96 && tx >= 604) {
-      setMode(MODE_CLOCK);                     // касание часов в шапке справа - экран часов
+      setMode(MODE_CLOCK);                     // касание часов в шапке справа - большие часы с бегущей строкой
     } else if (tx < 250 && ty >= 90 && ty < 250) {
       setMode(MODE_INFO);                      // касание иконки погоды - второй экран
+    } else if (tx >= 516 && ty >= 90 && ty < 250) {
+      setMode(MODE_CLOCK_PRO);                 // правая колонка погоды - экран «Метеостанция PRO»
     } else {
-      nextFetch = now;                         // остальное - обновить погоду сейчас
+      nextFetch = now;                         // центр (температура) - обновить погоду сейчас
     }
   }
 
@@ -478,9 +631,12 @@ void loop() {
                                    (long)wx.cur.sunrise, (long)wx.cur.sunset,
                                    wx.cur.desc, wx.cur.icon);
         }
+        if (wx.hasCur) uiClockProPushPressure(wx.cur.pressureMmHg);
         telegramSetWeather(wx);
         if (mode == MODE_MAIN) uiDrawWeather(wx);
         else if (mode == MODE_CLOCK) uiClockSetWeather(wx);
+        else if (mode == MODE_CLOCK_WX) uiClockWxInvalidate();
+        else if (mode == MODE_CLOCK_PRO) uiClockProInvalidate();
         else if (mode == MODE_INFO) { uiInfoSetWeather(wx); uiInfoOpen(); }
       }
 
