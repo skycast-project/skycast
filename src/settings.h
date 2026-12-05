@@ -103,6 +103,15 @@ struct NetCfg {
   char dns[16]  = "";
 };
 extern NetCfg g_net;
+
+// Адрес сервиса транспорта (обычно сервис на роутере, но можно любой другой)
+struct BusCfg {
+  char host[40] = "192.168.1.1";
+  uint16_t port = 8080;
+  char city[24] = "yar";        // слог города на kudikina.ru (yar - Ярославль)
+};
+extern BusCfg g_bus;
+
 bool netApplyConfig();   // вызвать до WiFi.begin(): применить статический IP
 bool netParseIp(const char* s, uint32_t& out);
 

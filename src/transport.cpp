@@ -1,4 +1,5 @@
 #include "transport.h"
+#include "settings.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -326,8 +327,10 @@ static void fetchStop(BusStop& st) {
 
   char enc[192];
   urlEncode(st.name, enc, sizeof(enc));
-  char url[256];
-  snprintf(url, sizeof(url), "http://192.168.1.1:8080/bus/rt?name=%s", enc);
+  char url[280];
+  snprintf(url, sizeof(url), "http://%s:%u/bus/rt?city=%s&name=%s",
+           g_bus.host[0] ? g_bus.host : "192.168.1.1", (unsigned)g_bus.port,
+           g_bus.city[0] ? g_bus.city : "yar", enc);
 
   WiFiClient client;
   HTTPClient http;

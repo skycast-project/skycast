@@ -290,7 +290,9 @@ static const char DASHBOARD[] PROGMEM = R"HTML(<!doctype html><html lang="ru"><h
 <div class="card"><div class="scr-bar" id="screens"></div><div class="act-row"><button class="chip-btn" onclick="command('screen')">🖼 Следующий экран</button><button class="chip-btn" onclick="command('weather')">🔄 Погода</button></div><div class="br-row"><span>💡 Яркость</span><input id="brightness" aria-label="Яркость" type="range" min="5" max="100" disabled><span class="br-val" id="level">—</span></div></div>
 <div class="card"><div class="card-h"><span class="card-t">🌡 Микроклимат</span><span class="badge" id="status" role="status">Подключение…</span></div><div class="stat3"><div class="box"><b id="temp">—</b><small>Дом</small></div><div class="box"><b id="humidity">—</b><small>Влажность</small></div><div class="box"><b id="pressure">—</b><small>Давление</small></div></div></div>
 <div class="card"><div class="card-h"><span class="card-t" id="place">🌤 Погода</span><span class="badge" id="outside">—</span></div><div class="fc3" id="forecast"></div></div>
-<div class="card"><div class="card-h"><span class="card-t">🚌 Транспорт</span><span class="badge" id="busstatus">—</span></div><div id="buslist"></div><div class="stop-row"><input id="stop0" type="text" placeholder="Остановка 1"><input id="stop1" type="text" placeholder="Остановка 2"><input id="stop2" type="text" placeholder="Остановка 3"><button class="chip-btn" onclick="saveStops()">💾 Сохранить остановки</button></div></div>
+<div class="card"><div class="card-h"><span class="card-t">🚌 Транспорт</span><span class="badge" id="busstatus">—</span></div><div id="buslist"></div><div class="stop-row"><input id="stop0" type="text" placeholder="Остановка 1"><input id="stop1" type="text" placeholder="Остановка 2"><input id="stop2" type="text" placeholder="Остановка 3"><div class="stop-row" style="flex-direction:row;gap:8px"><input id="bushost" type="text" placeholder="Сервер 192.168.1.1" style="flex:2"><input id="busport" type="number" placeholder="8080" style="flex:1">
+<input id="buscity" type="text" placeholder="город (yar)" style="flex:1"></div>
+<button class="chip-btn" onclick="saveStops()">💾 Сохранить остановки</button></div></div>
 <div class="card net"><div class="netico">📶</div><div><div class="t" id="ssid">Wi-Fi</div><div class="s" id="address"></div></div><div class="bars" id="bars"></div></div>
 <nav class="nav"><a href="/">🏠 Дашборд</a><a href="/settings">⚙ Настройки</a><a href="/settings/integrations">📡 Интеграции</a><a href="/settings/receive">📥 Приём</a><a href="/settings/sensors">🌡 Датчики</a><a href="/settings/telegram">✉ Telegram</a><a href="/update">🔄 Прошивка</a></nav></main>
 <script>
@@ -364,7 +366,7 @@ function renderBus(d){
 }
 async function saveStops(){
  try{
-  const body=new URLSearchParams({s1:el('stop0').value,s2:el('stop1').value,s3:el('stop2').value});
+  const body=new URLSearchParams({s1:el('stop0').value,s2:el('stop1').value,s3:el('stop2').value,bushost:(el('bushost')||{}).value||'',busport:(el('busport')||{}).value||'',buscity:(el('buscity')||{}).value||''});
   const r=await fetch('/api/bus',{method:'POST',body});
   show('busstatus',r.ok?'сохранено':'ошибка');
   setTimeout(refresh,800);

@@ -416,10 +416,20 @@ void webUiBegin() {
     };
     String s1 = q("s1"), s2 = q("s2"), s3 = q("s3");
     s1.trim(); s2.trim(); s3.trim();
+    String bh = q("bushost");
+    bh.trim();
+    if (bh.length() && bh != g_bus.host) { strlcpy(g_bus.host, bh.c_str(), sizeof(g_bus.host)); settingsSave(); }
+    String bc = q("buscity");
+    bc.trim();
+    if (bc.length() && bc != g_bus.city) { strlcpy(g_bus.city, bc.c_str(), sizeof(g_bus.city)); settingsSave(); }
+    if (q("busport").length()) {
+      uint16_t bp = (uint16_t)q("busport").toInt();
+      if (bp && bp != g_bus.port) { g_bus.port = bp; settingsSave(); }
+    }
     String mode = q("mode");
     if (mode.length()) transportSetDirect(mode == "direct");
     if (!s1.length() && !s2.length() && !s3.length()) {
-      if (!mode.length()) {
+      if (!mode.length() && !bh.length() && !bc.length() && !q("busport").length()) {
         r->send(400, "application/json", "{\"ok\":false,\"error\":\"empty\"}");
         return;
       }

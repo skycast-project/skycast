@@ -164,6 +164,9 @@ String apiStateJson() {
   display["epoch"] = (long)time(nullptr);
   display["ssid"] = WiFi.SSID();
   display["rssi"] = WiFi.RSSI();
+  display["bushost"] = g_bus.host;
+  display["busport"] = g_bus.port;
+  display["buscity"] = g_bus.city;
   display["ip"] = WiFi.localIP().toString();
   display["dhcp"] = g_net.dhcp;
   display["static_ip"] = g_net.ip;

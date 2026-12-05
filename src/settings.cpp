@@ -21,6 +21,7 @@ static const char* NVS_NS  = "wxstation";
 static const char* NVS_KEY = "set";
 
 NetCfg g_net;
+BusCfg g_bus;
 
 bool netParseIp(const char* s, uint32_t& out) {
   if (!s || !*s) return false;
@@ -112,6 +113,16 @@ void settingsLoad() {
   g_textFont = p.getUChar("txtfont", 0);
   if (g_textFont >= TEXT_FONT_COUNT) g_textFont = 0;
   g_net.dhcp = p.getUChar("dhcp", 1) != 0;
+  {
+    String h = p.getString("bushost", "192.168.1.1");
+    h.trim();
+    strlcpy(g_bus.host, h.c_str(), sizeof(g_bus.host));
+    uint16_t bp = p.getUShort("busport", 8080);
+    g_bus.port = bp ? bp : 8080;
+    String bc = p.getString("buscity", "yar");
+    bc.trim();
+    strlcpy(g_bus.city, bc.c_str(), sizeof(g_bus.city));
+  }
   String sIp = p.getString("ip", "");
   String sGw = p.getString("gw", "");
   String sMask = p.getString("mask", "255.255.255.0");
@@ -146,6 +157,9 @@ void settingsSave() {
   p.putString("gw", g_net.gw);
   p.putString("mask", g_net.mask);
   p.putString("dns", g_net.dns);
+  p.putString("bushost", g_bus.host);
+  p.putUShort("busport", g_bus.port);
+  p.putString("buscity", g_bus.city);
   p.end();
 }
 
