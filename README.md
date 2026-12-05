@@ -21,6 +21,17 @@
 
 Ещё стили часов: [классические](docs/screenshots/05-clock-classic.jpg) и [точечные](docs/screenshots/06-clock-dots.jpg).
 
+Экраны версии 1.4:
+
+| Главный экран | Часы и прогноз |
+|---|---|
+| ![Главный экран 1.4](docs/screenshots/07-v14-main-weather.jpg) | ![Часы и прогноз](docs/screenshots/08-v14-clock-wx.jpg) |
+
+| Транспорт |
+|---|
+| ![Транспорт](docs/screenshots/09-v14-transport.jpg) |
+
+
 ## Что умеет
 
 - **Главный экран**: температура с погодного сервиса, влажность/давление, описание,
