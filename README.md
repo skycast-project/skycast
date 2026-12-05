@@ -139,6 +139,10 @@ pio run -e esp32   -t upload   # ESP32 DevKit
 
 ![Экран транспорта](docs/screenshots/09-v14-transport.jpg)
 
+Другие города — через kudikina.ru: в поле остановки можно вставить ссылку вида
+`https://kudikina.ru/dmitr/1_ya_inzhenernaya/` (или `dmitr/1_ya_inzhenernaya`), сервис отдаст
+ближайшие рейсы по расписанию (без GPS).
+
 Подробно: [`docs/transport.md`](docs/transport.md) — формат запросов, `POST /api/bus`,
 проверка сервиса и что делать, если рейсов нет.
 
