@@ -1,5 +1,12 @@
 # Wi-Fi датчик для SKYCAST (ESP32 / ESP8266)
 
+![Схема подключения](../docs/sensor/wiring.png)
+
+![Портал Sensor-Setup](../docs/sensor/portal.png)
+
+Подробное описание: [`docs/sensor.md`](../docs/sensor.md).
+
+
 Прошивка внешнего Wi-Fi датчика, адаптированная под приёмник **SKYCAST** (`/api/sensor`).
 
 ## Как работает со SKYCAST

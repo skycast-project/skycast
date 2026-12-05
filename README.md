@@ -84,24 +84,29 @@ platformio run -e skycast -t uploadfs    # файловая система: ик
 
 ## SKYCAST Sensor (`skycast-sensor/`)
 
-Отдельная прошивка для ESP8266 (Wemos D1 mini) или ESP32: сама находит подключённые
-датчики (BME280/BMP280 на I2C, DS18B20 на OneWire) и раз в минуту отправляет
-показания на станцию по Wi-Fi (`POST /api/sensor`).
+Внешний Wi‑Fi датчик для ESP8266 (Wemos D1 mini, NodeMCU) или ESP32 с BME280 / BMP280 / DS18B20.
+Сам находит подключённый датчик и раз в N секунд отправляет показания на станцию (`POST /api/sensor`).
 
-Сборка: `cd skycast-sensor && pio run -e esp8266 -t upload` (или `-e esp32`).
+<img src="docs/sensor/wiring.png" width="720" alt="Схема подключения датчика">
 
-**Перед сборкой** создайте `skycast-sensor/src/secrets.h` со своими значениями
-(этот файл в `.gitignore` и в репозиторий не попадает):
+Подробное описание, распиновка и формат данных — в [`docs/sensor.md`](docs/sensor.md).
 
-```cpp
-#define WIFI_SSID    "your-wifi"
-#define WIFI_PASS    "your-password"
-#define STATION_HOST "192.168.1.100"
-#define STATION_PORT 80
-#define STATION_KEY  ""
+Настройка — через точку доступа **Sensor-Setup** (`http://192.168.4.1`, без пароля): сеть Wi‑Fi,
+IP и порт станции, `id` узла, имя датчика `n`, ключ `k`, интервал отправки.
+
+<img src="docs/sensor/portal.png" width="520" alt="Портал настройки датчика">
+
+Сборка и прошивка:
+
+```bash
+cd skycast-sensor
+pio run -e esp8266 -t upload   # Wemos D1 mini / NodeMCU
+pio run -e esp32   -t upload   # ESP32 DevKit
 ```
 
-Без этого файла прошивка соберётся с заглушками и не подключится к сети.
+После первого включения датчик поднимает точку доступа `Sensor-Setup`; после сохранения настроек
+он подключается к Wi‑Fi и появляется на станции в `/settings/sensors` под ключом `<id>/<n>`
+(например `ulica/bme76`).
 
 ## Home Assistant: два способа
 
