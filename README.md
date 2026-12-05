@@ -202,3 +202,6 @@ MIT — см. [LICENSE](LICENSE). История версий — [CHANGELOG.md]
 с указанием авторства. Проект собирается из открытых библиотек (LovyanGFX, ArduinoJson,
 ESPAsyncWebServer, PubSubClient, ESP32-audioI2S) — у каждой своя лицензия.
 
+## Документация
+
+- [`docs/tunnel.md`](docs/tunnel.md) — как повторить проект через туннель.

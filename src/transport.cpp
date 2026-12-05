@@ -327,16 +327,30 @@ static void fetchStop(BusStop& st) {
 
   char enc[192];
   urlEncode(st.name, enc, sizeof(enc));
-  char url[280];
-  snprintf(url, sizeof(url), "http://%s:%u/bus/rt?city=%s&name=%s",
-           g_bus.host[0] ? g_bus.host : "192.168.1.1", (unsigned)g_bus.port,
-           g_bus.city[0] ? g_bus.city : "yar", enc);
+  char url[320];
+  const char* host = g_bus.host[0] ? g_bus.host : "192.168.1.1";
+  bool secure = strncmp(host, "https://", 8) == 0;
+  if (secure) {
+    // адрес туннеля: https://host[/path] - порт берём из URL или 443
+    char base[96];
+    snprintf(base, sizeof(base), "%s", host + 8);
+    size_t bl = strlen(base);
+    while (bl && base[bl - 1] == '/') base[--bl] = 0;
+    snprintf(url, sizeof(url), "https://%s/bus/rt?city=%s&name=%s",
+             base, g_bus.city[0] ? g_bus.city : "yar", enc);
+  } else {
+    const char* h2 = strncmp(host, "http://", 7) == 0 ? host + 7 : host;
+    snprintf(url, sizeof(url), "http://%s:%u/bus/rt?city=%s&name=%s",
+             h2, (unsigned)g_bus.port, g_bus.city[0] ? g_bus.city : "yar", enc);
+  }
 
-  WiFiClient client;
+  WiFiClient plain;
+  WiFiClientSecure tls;
+  if (secure) tls.setInsecure();
   HTTPClient http;
-  http.setConnectTimeout(5000);
-  http.setTimeout(5000);
-  if (!http.begin(client, url)) return;
+  http.setConnectTimeout(secure ? 8000 : 5000);
+  http.setTimeout(secure ? 10000 : 5000);
+  if (!http.begin(secure ? (WiFiClient&)tls : (WiFiClient&)plain, url)) return;
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     http.end();
