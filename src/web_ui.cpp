@@ -416,13 +416,21 @@ void webUiBegin() {
     };
     String s1 = q("s1"), s2 = q("s2"), s3 = q("s3");
     s1.trim(); s2.trim(); s3.trim();
+    String mode = q("mode");
+    if (mode.length()) transportSetDirect(mode == "direct");
     if (!s1.length() && !s2.length() && !s3.length()) {
-      r->send(400, "application/json", "{\"ok\":false,\"error\":\"empty\"}");
+      if (!mode.length()) {
+        r->send(400, "application/json", "{\"ok\":false,\"error\":\"empty\"}");
+        return;
+      }
+      transportForceRefresh();
+      r->send(200, "application/json", "{\"ok\":true}");
       return;
     }
-    transportSaveStops(s1.length() ? s1.c_str() : nullptr,
-                       s2.length() ? s2.c_str() : nullptr,
-                       s3.length() ? s3.c_str() : nullptr);
+    if (s1.length() || s2.length() || s3.length())
+      transportSaveStops(s1.length() ? s1.c_str() : nullptr,
+                         s2.length() ? s2.c_str() : nullptr,
+                         s3.length() ? s3.c_str() : nullptr);
     transportForceRefresh();
     r->send(200, "application/json", "{\"ok\":true}");
   });

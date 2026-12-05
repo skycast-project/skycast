@@ -14,4 +14,5 @@ const char* transportStopName(int idx = 0);
 int  transportStopCount();
 void transportJson(String& out);              // JSON-массив маршрутов
 void transportFillState(JsonDocument& doc);
-void transportSaveStops(const char* s1, const char* s2, const char* s3);   // заполнить поля "bus" и "bus_stops" для /api/state
+void transportSaveStops(const char* s1, const char* s2, const char* s3);
+void transportSetDirect(bool on);   // true - не использовать сервис роутера   // заполнить поля "bus" и "bus_stops" для /api/state
