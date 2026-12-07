@@ -12,6 +12,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .coordinator import SkycastCoordinator
 from . import SkycastConfigEntry
+from .cleanup import remove_orphans
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -21,8 +22,13 @@ class SkycastButton(ButtonEntityDescription):
 
 BUTTONS: tuple[SkycastButton, ...] = (
     SkycastButton(key="screen", name="Сменить экран", icon="mdi:page-next-outline", command="screen"),
-    SkycastButton(key="home_screen", name="Экран Дома", icon="mdi:home-analytics", command="home"),
+    SkycastButton(key="main_screen", name="Главный экран", icon="mdi:weather-partly-cloudy", command="main"),
     SkycastButton(key="clock_screen", name="Большие часы", icon="mdi:clock-outline", command="clock"),
+    SkycastButton(key="clock_wx_screen", name="Часы и прогноз", icon="mdi:clock-time-four-outline", command="clock_wx"),
+    SkycastButton(key="clock_pro_screen", name="Метеостанция PRO", icon="mdi:view-dashboard-outline", command="clock_pro"),
+    SkycastButton(key="info_screen", name="Информация", icon="mdi:information-outline", command="info"),
+    SkycastButton(key="bus_screen", name="Транспорт", icon="mdi:bus-clock", command="bus"),
+    SkycastButton(key="home_screen", name="Экран Дома", icon="mdi:home-analytics", command="home"),
     SkycastButton(key="reboot", name="Перезагрузка", icon="mdi:restart", command="reboot"),
 )
 
@@ -32,7 +38,9 @@ async def async_setup_entry(
 ) -> None:
     coordinator = entry.runtime_data
     device = DeviceInfo(identifiers={(DOMAIN, coordinator.host)})
-    async_add_entities(SkycastButtonEntity(coordinator, d, device) for d in BUTTONS)
+    entities = [SkycastButtonEntity(coordinator, d, device) for d in BUTTONS]
+    remove_orphans(hass, entry, "button", {e.unique_id for e in entities})
+    async_add_entities(entities)
 
 
 class SkycastButtonEntity(CoordinatorEntity[SkycastCoordinator], ButtonEntity):

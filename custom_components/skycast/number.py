@@ -11,6 +11,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .coordinator import SkycastCoordinator
 from . import SkycastConfigEntry
+from .cleanup import remove_orphans
 
 
 async def async_setup_entry(
@@ -18,7 +19,9 @@ async def async_setup_entry(
 ) -> None:
     coordinator = entry.runtime_data
     device = DeviceInfo(identifiers={(DOMAIN, coordinator.host)})
-    async_add_entities([SkycastBrightness(coordinator, device)])
+    entities = [SkycastBrightness(coordinator, device)]
+    remove_orphans(hass, entry, "number", {e.unique_id for e in entities})
+    async_add_entities(entities)
 
 
 class SkycastBrightness(CoordinatorEntity[SkycastCoordinator], NumberEntity):
