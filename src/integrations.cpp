@@ -564,7 +564,7 @@ static void mqttPublishDiscovery(const IntegrationsConfig &c, const Snap &s, con
                 "\",\"stat_t\":\"" + base + "/" + d.sub + "\",\"avty_t\":\"" + base + "/availability\"";
       if (d.unit[0]) payload += ",\"unit_of_meas\":\"" + String(d.unit) + "\"";
       if (d.cls[0]) payload += ",\"dev_cla\":\"" + String(d.cls) + "\"";
-      if (d.group < 3) payload += ",\"stat_cla\":\"measurement\"";
+      if (d.group < 3 && d.unit[0]) payload += ",\"stat_cla\":\"measurement\"";
       payload += ",\"dev\":{\"ids\":[\"skycast_" + mac + "\"],\"name\":\"SKYCAST\",\"mf\":\"DIY\",\"mdl\":\"Sunton ESP32-S3 7in\"}}";
     }
     // Пустое сообщение с retain удаляет сущность отключённой группы в Home Assistant
@@ -725,11 +725,13 @@ static void mqttPublishAll(const IntegrationsConfig &c, const Snap &s, const Str
       if (s.wxSunrise) {
         time_t ts = (time_t)s.wxSunrise; tm tt; localtime_r(&ts, &tt);
         strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &tt);
+        snprintf(iso + strlen(iso), sizeof(iso) - strlen(iso), "%+03d:00", (int)g_set.tzHours);
         pubStr(base, "weather/sunrise", String(iso));
       }
       if (s.wxSunset) {
         time_t ts = (time_t)s.wxSunset; tm tt; localtime_r(&ts, &tt);
         strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &tt);
+        snprintf(iso + strlen(iso), sizeof(iso) - strlen(iso), "%+03d:00", (int)g_set.tzHours);
         pubStr(base, "weather/sunset", String(iso));
       }
       if (s.wxDesc[0]) pubStr(base, "weather/desc", String(s.wxDesc));

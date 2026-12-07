@@ -1,4 +1,4 @@
-"""Опрос станции и отправка команд по HTTP."""
+"""Опрос станции и отправка команд по HTTP (с digest-авторизацией)."""
 from __future__ import annotations
 
 import asyncio
@@ -6,12 +6,13 @@ from datetime import timedelta
 import logging
 
 import aiohttp
+from aiohttp import DigestAuthMiddleware
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, DEFAULT_USERNAME, DEFAULT_PASSWORD
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,6 +23,8 @@ class SkycastCoordinator(DataUpdateCoordinator[dict]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.host = entry.data["host"].strip()
         self.station_name = entry.data.get("name") or "SKYCAST"
+        self.username = (entry.data.get("username") or DEFAULT_USERNAME).strip()
+        self.password = entry.data.get("password") or DEFAULT_PASSWORD
         super().__init__(
             hass,
             _LOGGER,
@@ -31,17 +34,31 @@ class SkycastCoordinator(DataUpdateCoordinator[dict]):
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.host}"
+        host = self.host
+        if not host.startswith("http://") and not host.startswith("https://"):
+            host = f"http://{host}"
+        return host.rstrip("/")
+
+    def _middlewares(self):
+        """Digest-авторизация, если на станции включён пароль."""
+        if self.username:
+            return (DigestAuthMiddleware(self.username, self.password),)
+        return ()
+
+    async def _request_json(self, url: str, params: dict | None = None, timeout_s: int = 15) -> dict:
+        timeout = aiohttp.ClientTimeout(total=timeout_s)
+        async with aiohttp.ClientSession(timeout=timeout, middlewares=self._middlewares()) as session:
+            async with session.get(url, params=params) as resp:
+                if resp.status == 401:
+                    raise UpdateFailed("станция требует авторизацию: проверьте логин и пароль")
+                resp.raise_for_status()
+                return await resp.json(content_type=None)
 
     async def _async_update_data(self) -> dict:
         url = f"{self.base_url}/api/state"
         try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            data = await self._request_json(url)
+        except (aiohttp.ClientError, asyncio.TimeoutError, UpdateFailed) as err:
             raise UpdateFailed(f"станция недоступна: {err}") from err
         if not isinstance(data, dict) or "weather" not in data:
             raise UpdateFailed("неожиданный ответ станции")
@@ -54,12 +71,8 @@ class SkycastCoordinator(DataUpdateCoordinator[dict]):
             params["v"] = str(value)
         url = f"{self.base_url}/api/cmd"
         try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, params=params) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            data = await self._request_json(url, params=params, timeout_s=10)
+        except (aiohttp.ClientError, asyncio.TimeoutError, UpdateFailed) as err:
             _LOGGER.error("Команда %s не отправлена: %s", command, err)
             return False
         ok = bool(data.get("ok"))
