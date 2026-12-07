@@ -652,9 +652,35 @@ static const WifiField WIFI_FIELDS[] = {
   {"pressure", "давление",    "hPa",  "pressure",    2},
 };
 
+
+// Убирает из Home Assistant discovery-записи датчиков, которых больше нет
+static void mqttCleanupOldWifi(const String &mac, const String &cur) {
+  Preferences p;
+  String prev;
+  if (p.begin("integr", true)) { prev = p.getString("ha_wifi", ""); p.end(); }
+  if (prev.length()) {
+    int start = 0;
+    while (start < (int)prev.length()) {
+      int comma = prev.indexOf(',', start);
+      String obj = (comma < 0) ? prev.substring(start) : prev.substring(start, comma);
+      obj.trim();
+      if (obj.length() && cur.indexOf(obj) < 0) {
+        String topic = "homeassistant/sensor/skycast_" + mac + "/" + obj + "/config";
+        g_mqtt.publish(topic.c_str(), (const uint8_t *)"", 0, true);
+        g_mqtt.loop();
+        Serial.printf("mqtt: удалена устаревшая сущность %s\n", obj.c_str());
+      }
+      if (comma < 0) break;
+      start = comma + 1;
+    }
+  }
+  if (p.begin("integr", false)) { p.putString("ha_wifi", cur); p.end(); }
+}
+
 static void mqttPublishWifiDiscovery(const IntegrationsConfig &c, const String &base) {
   const String mac = macId();
   const int n = wsensorsCount();
+  String cur = "";
   for (int i = 0; i < n; i++) {
     String key, label;
     if (!wsensorsInfo(i, key, label)) continue;
@@ -677,8 +703,10 @@ static void mqttPublishWifiDiscovery(const IntegrationsConfig &c, const String &
       }
       g_mqtt.publish(topic.c_str(), (const uint8_t *)payload.c_str(), payload.length(), true);
       g_mqtt.loop();
+      if (has) { cur += obj; cur += ","; }
     }
   }
+  mqttCleanupOldWifi(mac, cur);
 }
 
 static void mqttPublishWifiStates(const String &base) {

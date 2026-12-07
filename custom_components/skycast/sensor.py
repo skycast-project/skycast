@@ -20,6 +20,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
@@ -221,6 +222,16 @@ async def async_setup_entry(
                     value=(lambda idx, k: lambda d: _day_value(d, idx, k))(i, kind),
                 ),
                 device))
+
+    # Удаляем сущности, которых больше нет в данных станции (устаревшие датчики/маршруты)
+    ent_reg = er.async_get(hass)
+    wanted = {e.unique_id for e in entities if getattr(e, "unique_id", None)}
+    prefix = f"{coordinator.host}_"
+    for entry_reg in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        if entry_reg.domain != "sensor":
+            continue
+        if entry_reg.unique_id.startswith(prefix) and entry_reg.unique_id not in wanted:
+            ent_reg.async_remove(entry_reg.entity_id)
 
     async_add_entities(entities)
 
