@@ -20,7 +20,7 @@ bool    g_smoothNightBr = true;
 uint8_t  g_weatherTheme = 1;  // 0 Классический, 1 Живое Небо, 2 Метео-кабина PRO, 3 Открытка, 4 Умный дашборд
 uint8_t  g_uiTheme      = 0;  // 0 Атмосферное стекло, 1 Живой фон по погоде, 2 Тёмная кабина OLED
 uint8_t  g_lcdPclkIdx   = 0;  // 0 = 12.0 МГц (240/20, ~26 Гц)
-uint8_t  g_wifiTxIdx    = 0;  // 0 = 8.5 дБм (минимум пульсаций питания)
+uint8_t  g_wifiTxIdx    = 2;  // 2 = 15 дБм (надёжная связь Wi-Fi и стабильное питание)
 uint64_t g_screenMask = DEFAULT_SCREEN_MASK; // 33 экрана (можно скрывать любые в /settings)
 uint16_t g_autoCarouselSec = 0;      // автосмена экранов (0 = выкл)
 CalEvent g_calEvents[CAL_EVENT_MAX]; // важные даты / дни рождения
@@ -62,10 +62,16 @@ bool netApplyConfig() {
   bool hasMask = parse(g_net.mask, mask);
   bool hasDns = parse(g_net.dns, dns);
   if (!hasMask) mask = IPAddress(255, 255, 255, 0);
-  WiFi.config(ip, hasGw ? gw : IPAddress(0, 0, 0, 0), mask,
-              hasDns ? dns : IPAddress(0, 0, 0, 0));
-  Serial.printf("net: static %s gw %s mask %s\n", ip.toString().c_str(),
-                hasGw ? gw.toString().c_str() : "-", mask.toString().c_str());
+  IPAddress dns1 = hasDns ? dns : (hasGw ? gw : IPAddress(8, 8, 8, 8));
+  IPAddress dns2 = (hasDns || hasGw) ? IPAddress(8, 8, 8, 8) : IPAddress(1, 1, 1, 1);
+  if (dns1 == dns2) dns2 = IPAddress(1, 1, 1, 1);
+  if (!WiFi.config(ip, hasGw ? gw : IPAddress(0, 0, 0, 0), mask, dns1, dns2)) {
+    Serial.println("net: WiFi.config вернул ошибку");
+    return false;
+  }
+  Serial.printf("net: static %s gw %s mask %s dns %s/%s\n", ip.toString().c_str(),
+                hasGw ? gw.toString().c_str() : "-", mask.toString().c_str(),
+                dns1.toString().c_str(), dns2.toString().c_str());
   return true;
 }
 
@@ -130,8 +136,8 @@ void settingsLoad() {
   if (g_uiTheme >= UI_THEME_COUNT) g_uiTheme = 0;
   g_lcdPclkIdx = p.getUChar("lcdpclk", 0);
   if (g_lcdPclkIdx >= LCD_PCLK_COUNT) g_lcdPclkIdx = 0;
-  g_wifiTxIdx = p.getUChar("wifitx", 0);
-  if (g_wifiTxIdx >= WIFI_TX_COUNT) g_wifiTxIdx = 0;
+  g_wifiTxIdx = p.getUChar("wifitx", 2);
+  if (g_wifiTxIdx >= WIFI_TX_COUNT) g_wifiTxIdx = 2;
   if (p.isKey("scrmask64")) {
     g_screenMask = p.getULong64("scrmask64", DEFAULT_SCREEN_MASK) | 1ULL;
   } else if (p.isKey("scrmask32")) {
@@ -222,6 +228,10 @@ void settingsFlushIfNeeded() {
     g_brightAutoPending = false;
     brightnessAuto(false);
   }
+}
+
+bool settingsHasPendingSave() {
+  return g_savePending;
 }
 
 bool isNightMinutes(int m) {

@@ -202,7 +202,7 @@ extern uint8_t g_lcdPclkIdx;
 static const char* const WIFI_TX_NAMES[WIFI_TX_COUNT] = {
   "8.5 дБм (мин. пульсации питания)",
   "11 дБм (баланс)",
-  "15 дБм (средняя)",
+  "15 дБм (рекомендуемый)",
   "19.5 дБм (максимум)"
 };
 extern uint8_t g_wifiTxIdx;
@@ -234,6 +234,7 @@ void settingsSave();
 // Безопасное отложенное сохранение в NVS из веб-обработчиков и фоновых задач (фактическая запись идёт в loop())
 void settingsRequestSave();
 void settingsFlushIfNeeded();
+bool settingsHasPendingSave();
 
 // Ночь ли в данную минуту суток (0..1439) по настройкам
 bool isNightMinutes(int minuteOfDay);

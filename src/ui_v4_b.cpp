@@ -282,9 +282,11 @@ static void drawDiag() {
   snprintf(b, sizeof(b), "Аптайм: %uд %02u:%02u:%02u", (unsigned)(up / 86400UL),
            (unsigned)((up % 86400UL) / 3600UL), (unsigned)((up % 3600UL) / 60UL), (unsigned)(up % 60UL));
   sfDraw(g_v3Spr, SF15, b, 38, 164, C_OK, SF_ML);
+  static const char* const kPclkLbl[LCD_PCLK_COUNT] = {"12.0МГц", "13.3МГц", "15.0МГц", "10.0МГц", "8.6МГц"};
+  static const char* const kTxLbl[WIFI_TX_COUNT]    = {"8.5дБм", "11дБм", "15дБм", "19.5дБм"};
   snprintf(b, sizeof(b), "PCLK: %s  •  TX: %s",
-           g_lcdPclkIdx == 0 ? "12.0МГц" : (g_lcdPclkIdx == 1 ? "13.3МГц" : "15МГц"),
-           g_wifiTxIdx == 0 ? "8.5дБм" : (g_wifiTxIdx == 1 ? "11дБм" : "15+дБм"));
+           kPclkLbl[g_lcdPclkIdx < LCD_PCLK_COUNT ? g_lcdPclkIdx : 0],
+           kTxLbl[g_wifiTxIdx < WIFI_TX_COUNT ? g_wifiTxIdx : 2]);
   sfDraw(g_v3Spr, SF12, b, 38, 193, C_MUTE, SF_ML);
 
   // 2) Память и OTA (406..776, 72..212)

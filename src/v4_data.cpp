@@ -583,6 +583,12 @@ void v4FlushIfNeeded() {
   saveToFsNow();
 }
 
+void v4FlushNow() {
+  if (!s_dirty) return;
+  s_dirty = false;
+  saveToFsNow();
+}
+
 uint32_t v4Version() { return s_ver; }
 
 void v4ExportJson(JsonObject out) {

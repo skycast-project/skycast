@@ -32,6 +32,60 @@ static bool portalActive = false;
 static bool serverStarted = false;
 static const char* AP_SSID = "CrowPanel-Weather";
 
+struct ScannedNet {
+  char ssid[33];
+  int  rssi;
+  bool open;
+};
+static ScannedNet s_scanNets[15];
+static int        s_scanCount = 0;
+
+static void cacheWifiScanBeforeAp() {
+  s_scanCount = 0;
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(false);
+  delay(80);
+  int n = WiFi.scanNetworks(false, false);
+  if (n <= 0) {
+    WiFi.scanDelete();
+    return;
+  }
+  for (int i = 0; i < n; i++) {
+    String ss = WiFi.SSID(i);
+    if (!ss.length()) continue;
+    int rssi = WiFi.RSSI(i);
+    bool isOpen = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+    int dup = -1;
+    for (int j = 0; j < s_scanCount; j++) {
+      if (strcmp(s_scanNets[j].ssid, ss.c_str()) == 0) { dup = j; break; }
+    }
+    if (dup >= 0) {
+      if (rssi > s_scanNets[dup].rssi) {
+        s_scanNets[dup].rssi = rssi;
+        s_scanNets[dup].open = isOpen;
+      }
+      continue;
+    }
+    if (s_scanCount < 15) {
+      strlcpy(s_scanNets[s_scanCount].ssid, ss.c_str(), sizeof(s_scanNets[0].ssid));
+      s_scanNets[s_scanCount].rssi = rssi;
+      s_scanNets[s_scanCount].open = isOpen;
+      s_scanCount++;
+    }
+  }
+  WiFi.scanDelete();
+  for (int i = 0; i < s_scanCount; i++) {
+    for (int j = i + 1; j < s_scanCount; j++) {
+      if (s_scanNets[j].rssi > s_scanNets[i].rssi) {
+        ScannedNet tmp = s_scanNets[i];
+        s_scanNets[i] = s_scanNets[j];
+        s_scanNets[j] = tmp;
+      }
+    }
+  }
+  Serial.printf("WiFi scan (portal): найдено %d сетей\n", s_scanCount);
+}
+
 // ---------- вспомогательное ----------
 static String esc(const String& s) {
   String o;
@@ -81,8 +135,91 @@ static bool parseHM(const String& v, int& h, int& m) {
 static void restartSoon(uint32_t ms) {
   xTaskCreate([](void* p) {
     vTaskDelay(pdMS_TO_TICKS((uint32_t)(uintptr_t)p));
+    // Гарантируем завершение записи NVS на основном ядре до перезагрузки
+    uint32_t t0 = millis();
+    while (settingsHasPendingSave() && (uint32_t)(millis() - t0) < 3000UL) {
+      vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    vTaskDelay(pdMS_TO_TICKS(150));
     ESP.restart();
   }, "restart", 2048, (void*)(uintptr_t)ms, 1, nullptr);
+}
+
+// ---------- компактная страница первоначальной настройки Wi-Fi (Captive Portal) ----------
+static PsramHtml buildPortalPage(const String& errMsg) {
+  const Settings& s = g_set;
+  String curSsid = (strcmp(s.wifiSsid, "your-wifi") == 0) ? String("") : String(s.wifiSsid);
+
+  PsramHtml h;
+  h.reserve(10240);
+  h += F("<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>"
+         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+         "<title>SKYCAST — Настройка Wi-Fi</title><style>"
+         "body{font-family:system-ui,-apple-system,sans-serif;background:#090d18;color:#eef2ff;margin:0;padding:14px}"
+         ".w{max-width:500px;margin:0 auto}h1{font-size:21px;margin:4px 0 6px;color:#38bdf8}"
+         ".sub{color:#94a3b8;font-size:13.5px;margin:0 0 14px}"
+         ".card{background:#121a2d;border:1px solid #263452;border-radius:14px;padding:14px;margin:12px 0}"
+         ".t{color:#fcd05a;font-weight:700;font-size:14.5px;margin:0 0 10px}"
+         "label.f{display:block;font-size:13px;color:#cbd5e1;margin:9px 0 4px}"
+         "input[type=text],input[type=password],input[type=number],select{width:100%;box-sizing:border-box;background:#0a101f;color:#fff;border:1px solid #2d3e62;border-radius:9px;padding:10px;font-size:15px}"
+         ".pw-row{display:flex;gap:8px}.pw-row input{flex:1}"
+         ".pw-btn{width:auto;margin:0;padding:0 12px;border-radius:9px;border:1px solid #2d3e62;background:#1e293b;color:#e2e8f0;font-size:14px;cursor:pointer}"
+         ".cb{display:flex;align-items:center;gap:10px;margin:10px 0 4px;font-size:14px;color:#cbd5e1}"
+         ".cb input{width:20px;height:20px}"
+         "button.primary{width:100%;padding:13px;border:0;border-radius:11px;background:#0ea5e9;color:#04111d;font-weight:700;font-size:16px;margin-top:14px;cursor:pointer}"
+         ".nets{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto}"
+         ".net{display:flex;justify-content:space-between;align-items:center;padding:9px 11px;border-radius:9px;background:#0a101f;border:1px solid #263452;color:#eef2ff;cursor:pointer;text-align:left;width:100%;font-size:14px}"
+         ".net:hover{border-color:#38bdf8}.rssi{color:#94a3b8;font-size:12.5px;white-space:nowrap;margin-left:8px}"
+         ".err{background:#5a1d1d;border:1px solid #f87171;border-radius:10px;padding:10px;margin:10px 0;font-size:14px}"
+         "details summary{cursor:pointer;color:#7dd3fc;font-size:14px;font-weight:600;margin:4px 0}"
+         ".hint{color:#94a3b8;font-size:12.5px;margin:8px 0 0;line-height:1.4}"
+         "a{color:#38bdf8}"
+         "</style></head><body><div class='w'>"
+         "<h1>SKYCAST — Подключение Wi-Fi</h1>"
+         "<p class='sub'>Выберите домашнюю сеть 2.4 ГГц и введите пароль. После сохранения станция перезагрузится и покажет свой IP на экране.</p>");
+  if (errMsg.length()) h += "<div class='err'>" + esc(errMsg) + "</div>";
+
+  if (s_scanCount > 0) {
+    h += F("<div class='card'><div class='t'>Найденные сети Wi-Fi (2.4 ГГц)</div><div class='nets'>");
+    for (int i = 0; i < s_scanCount; i++) {
+      h += "<button type='button' class='net' onclick=\"pickNet(this)\" data-s='" + esc(s_scanNets[i].ssid) +
+           "' data-o='" + String(s_scanNets[i].open ? "1" : "0") + "'><span>" +
+           String(s_scanNets[i].open ? "🔓 " : "🔒 ") + esc(s_scanNets[i].ssid) +
+           "</span><span class='rssi'>" + String(s_scanNets[i].rssi) + " дБм</span></button>";
+    }
+    h += F("</div></div>");
+  }
+
+  h += F("<form class='card' method='POST' action='/portal/save'>"
+         "<div class='t'>Параметры подключения</div>"
+         "<label class='f'>Имя сети Wi-Fi (SSID, 2.4 ГГц)</label>");
+  h += "<input type='text' id='ssid' name='ssid' maxlength='32' required value='" + esc(curSsid) + "' placeholder='Название вашей сети Wi-Fi'>";
+  h += F("<label class='f'>Пароль Wi-Fi</label>"
+         "<div class='pw-row'><input type='password' id='pass' name='pass' maxlength='64' placeholder='Введите пароль сети'>"
+         "<button type='button' class='pw-btn' onclick=\"var p=document.getElementById('pass');p.type=p.type==='password'?'text':'password'\">👁</button></div>"
+         "<label class='cb'><input type='checkbox' id='passClear' name='passClear'><span>Открытая сеть (без пароля)</span></label>");
+
+  h += F("<details style='margin-top:12px'><summary>Дополнительно: город, часовой пояс, статический IP</summary>"
+         "<label class='f'>Город</label>");
+  h += "<input type='text' name='city' maxlength='31' value='" + esc(s.city) + "'>";
+  h += F("<label class='f'>Часовой пояс (часы от UTC, Москва = 3)</label>");
+  h += "<input type='number' name='tz' min='-12' max='14' value='" + String(s.tzHours) + "'>";
+  h += F("<label class='f'>Адрес в сети</label><select name='dhcp'>");
+  h += String("<option value='1'") + (g_net.dhcp ? " selected" : "") + ">DHCP (автоматически)</option>";
+  h += String("<option value='0'") + (g_net.dhcp ? "" : " selected") + ">Статический IP</option></select>";
+  h += "<label class='f'>Статический IP</label><input type='text' name='ip' value='" + esc(g_net.ip) + "' placeholder='192.168.1.240'>";
+  h += "<label class='f'>Шлюз (роутер)</label><input type='text' name='gw' value='" + esc(g_net.gw) + "' placeholder='192.168.1.1'>";
+  h += "<label class='f'>Маска</label><input type='text' name='mask' value='" + esc(g_net.mask) + "' placeholder='255.255.255.0'>";
+  h += "<label class='f'>DNS (если пусто — берётся шлюз / 8.8.8.8)</label><input type='text' name='dns' value='" + esc(g_net.dns) + "' placeholder='192.168.1.1'>";
+  h += F("</details>"
+         "<button type='submit' class='primary'>💾 Сохранить и подключиться</button>"
+         "<p class='hint'>ESP32-S3 поддерживает сети <b>2.4 ГГц</b>. <a href='/settings'>Открыть все настройки</a></p>"
+         "</form>"
+         "<script>function pickNet(b){document.getElementById('ssid').value=b.getAttribute('data-s')||'';"
+         "var o=b.getAttribute('data-o')==='1';document.getElementById('passClear').checked=o;"
+         "if(!o)document.getElementById('pass').focus();}</script>"
+         "</div></body></html>");
+  return h;
 }
 
 // ---------- страница ----------
@@ -287,8 +424,10 @@ static PsramHtml buildPage(const String& notice) {
 
   // --- сеть и погода ---
   h += F("<fieldset><legend>Wi-Fi и погода</legend>");
-  h += row("Сеть Wi-Fi (SSID)", "<input type='text' name='ssid' value='" + esc(s.wifiSsid) + "'>");
+  String dispSsid = (strcmp(s.wifiSsid, "your-wifi") == 0) ? String("") : String(s.wifiSsid);
+  h += row("Сеть Wi-Fi (SSID)", "<input type='text' name='ssid' value='" + esc(dispSsid) + "' placeholder='Имя сети 2.4 ГГц'>");
   h += row("Пароль Wi-Fi", "<input type='password' name='pass' placeholder='не менять'>");
+  h += row("Открытая сеть Wi-Fi (без пароля)", "<input type='checkbox' name='passClear'>");
   h += row("Адрес в сети", "<select name='dhcp'>" +
            String("<option value='1'") + (g_net.dhcp ? " selected" : "") + ">DHCP (авто)</option>" +
            String("<option value='0'") + (g_net.dhcp ? "" : " selected") + ">Статический</option>" +
@@ -312,7 +451,7 @@ h += row("Город (подпись)", "<input type='text' name='city' value='"
   h += F("<p class='hint'>Пустые поля пароля и ключа оставляют старые значения. "
          "После смены сети или часового пояса станция перезагрузится.</p></fieldset>");
 
-  h += F("</form>"
+  h += F("<button type='submit' class='primary'>💾 Сохранить все настройки</button></form>"
          "<form method='POST' action='/reboot' onsubmit=\"return confirm('Перезагрузить станцию?');\">"
          "<button type='submit' style='background:#7a2626'>Перезагрузить станцию</button></form>"
 
@@ -321,6 +460,70 @@ h += row("Город (подпись)", "<input type='text' name='city' value='"
 }
 
 // ---------- обработчики ----------
+static void handlePortalRoot(AsyncWebServerRequest* r) {
+  buildPortalPage("").send(r);
+}
+
+static void handlePortalSave(AsyncWebServerRequest* r) {
+  if (!portalActive && !integrationsAuth(r)) return;
+  auto has = [&](const char* n) { return r->hasParam(n, true); };
+  auto P   = [&](const char* n) -> String { return has(n) ? r->getParam(n, true)->value() : String(); };
+
+  String ssid = P("ssid");
+  ssid.trim();
+  if (!ssid.length()) {
+    buildPortalPage("Укажите имя сети Wi-Fi (SSID)").send(r);
+    return;
+  }
+
+  Settings s = g_set;
+  bool ssidChanged = (ssid != s.wifiSsid);
+  strlcpy(s.wifiSsid, ssid.c_str(), sizeof(s.wifiSsid));
+
+  String pass = P("pass");
+  if (has("passClear")) {
+    s.wifiPass[0] = 0;
+  } else if (pass.length()) {
+    strlcpy(s.wifiPass, pass.c_str(), sizeof(s.wifiPass));
+  } else if (ssidChanged && strcmp(s.wifiPass, "your-password") == 0) {
+    s.wifiPass[0] = 0;
+  }
+
+  if (has("dhcp")) {
+    g_net.dhcp = (P("dhcp").toInt() != 0);
+  }
+  auto cpNet = [&](const char* name, char* dst, size_t len, bool allowEmpty) {
+    if (!has(name)) return;
+    String v = P(name); v.trim();
+    if (v.length() || allowEmpty) strlcpy(dst, v.c_str(), len);
+  };
+  cpNet("ip",   g_net.ip,   sizeof(g_net.ip),   g_net.dhcp);
+  cpNet("gw",   g_net.gw,   sizeof(g_net.gw),   true);
+  cpNet("mask", g_net.mask, sizeof(g_net.mask), false);
+  cpNet("dns",  g_net.dns,  sizeof(g_net.dns),  true);
+
+  String city = P("city"); city.trim();
+  if (city.length()) strlcpy(s.city, city.c_str(), sizeof(s.city));
+  if (has("tz") && P("tz").length()) {
+    int tz = P("tz").toInt();
+    if (tz >= -12 && tz <= 14) s.tzHours = (int8_t)tz;
+  }
+
+  settingsSanitize(s);
+  g_set = s;
+  settingsRequestSave();
+
+  String resp = "<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                "<body style='font-family:system-ui,sans-serif;background:#090d18;color:#eef2ff;padding:24px'>"
+                "<h2 style='color:#34d399'>✓ Сохранено</h2>"
+                "<p>Станция сохраняет сеть <b>" + esc(s.wifiSsid) + "</b> и перезагружается.</p>"
+                "<p style='color:#94a3b8'>Через 15–20 секунд на экране станции появится её новый IP-адрес (также доступен адрес <b>http://skycast.local</b>).</p>"
+                "</body></html>";
+  r->send(200, "text/html; charset=utf-8", resp);
+  restartSoon(1500);
+}
+
 static void handleRoot(AsyncWebServerRequest* r) {
   if (!portalActive && !integrationsAuth(r)) return;
   String notice = r->hasParam("ok") ? "Сохранено" : "";
@@ -446,9 +649,21 @@ static void handleSave(AsyncWebServerRequest* r) {
 
   String ssid = P("ssid");
   ssid.trim();
-  if (ssid.length() && ssid != s.wifiSsid) { strlcpy(s.wifiSsid, ssid.c_str(), sizeof(s.wifiSsid)); needRestart = true; }
+  bool ssidChanged = false;
+  if (ssid.length() && ssid != s.wifiSsid) {
+    strlcpy(s.wifiSsid, ssid.c_str(), sizeof(s.wifiSsid));
+    ssidChanged = true;
+    needRestart = true;
+  }
   String pass = P("pass");
-  if (pass.length()) { strlcpy(s.wifiPass, pass.c_str(), sizeof(s.wifiPass)); needRestart = true; }
+  if (has("passClear")) {
+    if (s.wifiPass[0] != 0) { s.wifiPass[0] = 0; needRestart = true; }
+  } else if (pass.length()) {
+    strlcpy(s.wifiPass, pass.c_str(), sizeof(s.wifiPass));
+    needRestart = true;
+  } else if (ssidChanged && strcmp(s.wifiPass, "your-password") == 0) {
+    s.wifiPass[0] = 0;
+  }
 
   if (has("dhcp")) {
     bool d = I("dhcp", g_net.dhcp ? 1 : 0, 0, 1) != 0;
@@ -456,15 +671,16 @@ static void handleSave(AsyncWebServerRequest* r) {
     g_net.dhcp = d;
   }
   {
-    auto setIp = [&](const char* name, char* dst, size_t len) {
+    auto setIp = [&](const char* name, char* dst, size_t len, bool allowEmpty) {
+      if (!has(name)) return;
       String v = P(name);
       v.trim();
-      if (v.length() && v != dst) { strlcpy(dst, v.c_str(), len); needRestart = true; }
+      if ((v.length() || allowEmpty) && v != dst) { strlcpy(dst, v.c_str(), len); needRestart = true; }
     };
-    setIp("ip", g_net.ip, sizeof(g_net.ip));
-    setIp("gw", g_net.gw, sizeof(g_net.gw));
-    setIp("mask", g_net.mask, sizeof(g_net.mask));
-    setIp("dns", g_net.dns, sizeof(g_net.dns));
+    setIp("ip",   g_net.ip,   sizeof(g_net.ip),   g_net.dhcp);
+    setIp("gw",   g_net.gw,   sizeof(g_net.gw),   true);
+    setIp("mask", g_net.mask, sizeof(g_net.mask), false);
+    setIp("dns",  g_net.dns,  sizeof(g_net.dns),  true);
   }
   String owm = P("owm");
   owm.trim();
@@ -700,9 +916,10 @@ void webUiBegin() {
   server.on("/favicon.png", HTTP_GET, serveLogo);
   server.on(AsyncURIMatcher::exact("/settings"), HTTP_GET, handleRoot);
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
-    if (portalActive) { handleRoot(r); return; }
+    if (portalActive) { handlePortalRoot(r); return; }
     if (integrationsAuth(r)) webSendStatic(r, "text/html; charset=utf-8", DASHBOARD, sizeof(DASHBOARD) - 1, false);
   });
+  server.on("/portal/save", HTTP_POST, handlePortalSave);
   server.on("/style.css", HTTP_GET, [](AsyncWebServerRequest* r) {
     webSendStatic(r, "text/css; charset=utf-8", STYLE_CSS, sizeof(STYLE_CSS) - 1, true);
   });
@@ -728,16 +945,20 @@ void webUiBegin() {
 }
 
 void webUiStartPortal() {
-  WiFi.disconnect(true);
+  cacheWifiScanBeforeAp();
+  WiFi.disconnect(false);
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID);
+  delay(120);
+  WiFi.setTxPower(WIFI_POWER_15dBm);     // уверенный сигнал точки доступа настройки
   IPAddress ip = WiFi.softAPIP();
   Serial.print("Точка доступа настройки, IP: ");
   Serial.println(ip);
+  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
   dnsServer.start(53, "*", ip);          // все адреса ведут сюда - телефон сам предложит "Войти в сеть"
-  server.onNotFound(handleRoot);         // проверки captive-портала iOS/Android получают страницу настройки
-  webUiBegin();
   portalActive = true;
+  server.onNotFound(handlePortalRoot);   // проверки captive-портала iOS/Android получают компактную страницу Wi-Fi
+  webUiBegin();
 }
 
 void webUiLoop() {

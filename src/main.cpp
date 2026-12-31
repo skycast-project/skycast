@@ -16,6 +16,7 @@
 #include <time.h>
 #include "alarm.h"
 #include "audio_engine.h"
+#include "backup.h"
 #include "chime.h"
 #include "config.h"
 #include "extra_data.h"
@@ -185,7 +186,7 @@ static void applyWifiRadioPolicy() {
   static const wifi_power_t kPwr[WIFI_TX_COUNT] = {
     WIFI_POWER_8_5dBm, WIFI_POWER_11dBm, WIFI_POWER_15dBm, WIFI_POWER_19_5dBm
   };
-  uint8_t idx = g_wifiTxIdx < WIFI_TX_COUNT ? g_wifiTxIdx : 0;
+  uint8_t idx = g_wifiTxIdx < WIFI_TX_COUNT ? g_wifiTxIdx : 2;
   // Отключаем Modem Sleep (иначе Wi-Fi включается/гаснет каждые 100 мс = 10 Гц пульсации по шине 3.3В/5В!)
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
@@ -205,10 +206,18 @@ static void boostLcdGdmaPriority() {
 }
 
 static bool connectWifi(uint32_t timeoutMs) {
+  if (!g_set.wifiSsid[0] || strcmp(g_set.wifiSsid, "your-wifi") == 0) {
+    Serial.println("WiFi: сеть не задана -> запуск портала настройки");
+    return false;
+  }
+
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  WiFi.setHostname("skycast");
   WiFi.setAutoReconnect(true);
   applyWifiRadioPolicy();
 
+  const char* pass = g_set.wifiPass[0] ? g_set.wifiPass : nullptr;
   uint32_t animT0 = millis();
   auto waitAnim = [&](uint32_t maxMs) {
     uint32_t t0 = millis();
@@ -221,7 +230,7 @@ static bool connectWifi(uint32_t timeoutMs) {
   bool staticCfg = (!g_net.dhcp && g_net.ip[0] && netApplyConfig());
   if (staticCfg) {
     Serial.printf("net: static %s gw %s mask %s\n", g_net.ip, g_net.gw, g_net.mask);
-    WiFi.begin(g_set.wifiSsid, g_set.wifiPass);
+    WiFi.begin(g_set.wifiSsid, pass);
     waitAnim(20000);
     if (WiFi.status() == WL_CONNECTED) {
       applyWifiRadioPolicy();
@@ -232,10 +241,12 @@ static bool connectWifi(uint32_t timeoutMs) {
     WiFi.mode(WIFI_OFF);
     delay(300);
     WiFi.mode(WIFI_STA);
+    WiFi.setHostname("skycast");
+    WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
     WiFi.setAutoReconnect(true);
     applyWifiRadioPolicy();
   }
-  WiFi.begin(g_set.wifiSsid, g_set.wifiPass);
+  WiFi.begin(g_set.wifiSsid, pass);
   waitAnim(timeoutMs);
   if (WiFi.status() == WL_CONNECTED) applyWifiRadioPolicy();
   return WiFi.status() == WL_CONNECTED;
@@ -732,6 +743,8 @@ String apiStateJson() {
   return out;
 }
 
+static bool g_wdtReady = false;
+
 static void initWatchdog() {
   esp_task_wdt_config_t cfg{};
   cfg.timeout_ms = 30000;
@@ -742,6 +755,21 @@ static void initWatchdog() {
   }
   if (esp_task_wdt_status(NULL) == ESP_ERR_NOT_FOUND) {
     esp_task_wdt_add(NULL);
+  }
+  g_wdtReady = true;
+}
+
+static void flushAllPendingSaves(bool force) {
+  settingsFlushIfNeeded();
+  wsensorsTick();
+  integrationsFlushIfNeeded();
+  telegramFlushIfNeeded();
+  smartTick();
+  if (force) {
+    extraFlushNow();
+    v4FlushNow();
+  } else {
+    v4FlushIfNeeded();
   }
 }
 
@@ -918,17 +946,22 @@ static void handleTap(int32_t tx, int32_t ty) {
 
 void loop() {
   uint32_t now = millis();
-  esp_task_wdt_reset();
+  if (g_wdtReady) esp_task_wdt_reset();
 
   // ---------- режим настройки Wi-Fi (точка доступа) ----------
   if (webUiPortalActive()) {
     webUiLoop();
+    // КРИТИЧНО: сбрасываем NVS/LittleFS прямо в режиме портала — иначе сохранение Wi-Fi перед перезагрузкой терялось!
+    flushAllPendingSaves(true);
     static uint32_t lastPortalDraw = 0;
+    static uint32_t lastPortalActivity = 0;
+    if (lastPortalActivity == 0) lastPortalActivity = portalStartedAt ? portalStartedAt : now;
+    if (WiFi.softAPgetStationNum() > 0) lastPortalActivity = now;  // не сбрасываем портал, пока пользователь подключён!
     if ((uint32_t)(now - lastPortalDraw) >= 80UL) {
       lastPortalDraw = now;
       uiBootWifiPortal("CrowPanel-Weather", WiFi.softAPIP().toString().c_str(), now - portalStartedAt);
     }
-    if (now - portalStartedAt > 180000UL) ESP.restart();
+    if (!settingsHasPendingSave() && (uint32_t)(now - lastPortalActivity) > 180000UL) ESP.restart();
     delay(5);
     return;
   }
@@ -937,12 +970,7 @@ void loop() {
   sensorLoop(now);
 
   // Безопасная отложенная запись NVS, UDP-маячок 42175, плавная яркость, OTA-подтверждение, фоновая история 24 ч
-  settingsFlushIfNeeded();
-  wsensorsTick();
-  integrationsFlushIfNeeded();
-  telegramFlushIfNeeded();
-  smartTick();
-  v4FlushIfNeeded();
+  flushAllPendingSaves(backupTakeForceFlush());
   otaTickHealth();
   {
     bool wantRed = v4IsRedNightActive();
@@ -1277,11 +1305,60 @@ void loop() {
     }
   }
 
-  // ---------- раз в секунду: день/ночь (плавно), будильник, таймер, озвучка ----------
+  // ---------- раз в секунду: Wi-Fi watchdog, день/ночь (плавно), будильник, таймер, озвучка ----------
   static uint32_t lastSecond = 0;
   static int lastNight = -1;
   if (now - lastSecond >= 1000) {
     lastSecond = now;
+
+    // Неблокирующий сторож Wi-Fi: самовосстановление после перезагрузки роутера и обновление IP/mDNS
+    {
+      static bool      wifiInit    = false;
+      static bool      wifiWasConn = true;
+      static uint32_t  wifiLostAt  = 0;
+      static uint32_t  wifiRetryAt = 0;
+      static IPAddress wifiLastIp;
+      if (WiFi.status() == WL_CONNECTED) {
+        IPAddress curIp = WiFi.localIP();
+        if (!wifiInit) {
+          wifiInit = true;
+          wifiWasConn = true;
+          wifiLastIp = curIp;
+        } else if (!wifiWasConn || curIp != wifiLastIp) {
+          wifiWasConn = true;
+          wifiLastIp = curIp;
+          applyWifiRadioPolicy();
+          String ipS = curIp.toString();
+          uiSetIp(ipS.c_str());
+          MDNS.end();
+          if (MDNS.begin("skycast")) MDNS.addService("http", "tcp", 80);
+          Serial.printf("WiFi: связь восстановлена, IP %s (%d дБм)\n", ipS.c_str(), WiFi.RSSI());
+          v4Log("WIFI", "На связи: %s (%d дБм)", ipS.c_str(), WiFi.RSSI());
+        }
+      } else {
+        if (!wifiInit || wifiWasConn) {
+          wifiInit = true;
+          wifiWasConn = false;
+          wifiLostAt = now;
+          wifiRetryAt = now;
+          Serial.println("WiFi: связь потеряна, жду автопереподключения...");
+          v4Log("WIFI", "Связь потеряна — автопереподключение");
+        } else if ((uint32_t)(now - wifiRetryAt) >= 30000UL) {
+          wifiRetryAt = now;
+          if ((uint32_t)(now - wifiLostAt) >= 90000UL) {
+            Serial.println("WiFi: перезапуск STA (WiFi.begin)...");
+            WiFi.disconnect(false);
+            if (!g_net.dhcp && g_net.ip[0]) netApplyConfig();
+            const char* wp = g_set.wifiPass[0] ? g_set.wifiPass : nullptr;
+            WiFi.begin(g_set.wifiSsid, wp);
+          } else {
+            Serial.println("WiFi: WiFi.reconnect()...");
+            WiFi.reconnect();
+          }
+        }
+      }
+    }
+
     integrationsUpdateSnapshot();
     int n = nightNow() ? 1 : 0;
     if (n != lastNight) {

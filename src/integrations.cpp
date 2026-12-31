@@ -1111,7 +1111,7 @@ static void mqttTick(const IntegrationsConfig &c, const Snap &s, uint32_t ver) {
   }
 
   if (!g_mqtt.connected()) {
-    if (nextTry != 0 && millis() < nextTry) return;
+    if (nextTry != 0 && (long)(millis() - nextTry) < 0) return;
 
     String base = mqttBaseOf(c);
     availTopic = base + "/availability";

@@ -428,6 +428,7 @@ static void sendMainPage() {
   h += F("<form class='c' method='POST' action='/save'><h2>⚙ Настройки</h2>");
   h += F("<label>Имя сети Wi-Fi (SSID)</label><input name='ssid' value='"); h += htmlEsc(cfg.ssid); h += F("' required>");
   h += F("<label>Пароль Wi-Fi</label><input name='pass' type='password' placeholder='оставьте пустым, чтобы не менять'>");
+  h += F("<label style='display:flex;align-items:center;gap:8px;margin-top:8px'><input type='checkbox' name='passclr' style='width:18px;height:18px'><span>Открытая сеть (без пароля)</span></label>");
   h += F("<label>ID датчика (латиница, цифры, - _)</label><input name='id' maxlength='16' value='"); h += htmlEsc(cfg.sensorId); h += F("' required>");
   h += F("<div class='r'><div><label>Ключ станции (если задан)</label><input name='key' maxlength='23' value='"); h += htmlEsc(cfg.secretKey); h += F("'></div>");
   h += F("<div><label>mDNS 1 (без .local)</label><input name='h1' maxlength='32' value='"); h += htmlEsc(cfg.host1); h += F("'></div></div>");
@@ -481,7 +482,9 @@ static void setupWeb() {
       String s = server.arg("ssid"); s.trim();
       if (s.length()) strlcpy(cfg.ssid, s.c_str(), sizeof(cfg.ssid));
     }
-    if (server.hasArg("pass")) {
+    if (server.hasArg("passclr")) {
+      cfg.pass[0] = 0;
+    } else if (server.hasArg("pass")) {
       String p = server.arg("pass");
       if (p.length()) strlcpy(cfg.pass, p.c_str(), sizeof(cfg.pass));
     }
@@ -570,7 +573,8 @@ static bool connectSta(uint32_t timeoutMs) {
   if (!strlen(cfg.ssid)) return false;
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(cfg.ssid, cfg.pass);
+  const char *wp = cfg.pass[0] ? cfg.pass : nullptr;
+  WiFi.begin(cfg.ssid, wp);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
     delay(150);
@@ -664,6 +668,12 @@ void loop() {
     uint32_t iv = (uint32_t)cfg.intervalSec * 1000UL;
     if (lastSendMs == 0 || (uint32_t)(millis() - lastSendMs) >= iv) {
       sendMeasurements();
+    }
+  } else {
+    static uint32_t lastReconnMs = 0;
+    if (lastReconnMs == 0 || (uint32_t)(millis() - lastReconnMs) >= 60000UL) {
+      lastReconnMs = millis();
+      WiFi.reconnect();
     }
   }
   delay(10);

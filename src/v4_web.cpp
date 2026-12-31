@@ -516,7 +516,7 @@ void v4RegisterWeb(AsyncWebServer& srv) {
       r->send(200, "application/json", "{\"ok\":true}");
     },
     [](AsyncWebServerRequest* r, const String& filename, size_t index, uint8_t* data, size_t len, bool final) {
-      if (!integrationsCheckAuth(r) || !audioSdReady()) return;
+      if ((integrationsPasswordSet() && !integrationsCheckAuth(r)) || !audioSdReady()) return;
       if (index == 0) {
         if (s_sdUploadFile) s_sdUploadFile.close();
         String dir = r->hasParam("dir") ? r->getParam("dir")->value() : "/";

@@ -181,6 +181,10 @@ static void saveToFs() {
   g_lastSaveMs = millis();
 }
 
+void extraFlushNow() {
+  if (g_dirty) saveToFs();
+}
+
 void extraInit() {
   if (!g_mux)    g_mux = xSemaphoreCreateMutex();
   if (!g_camMux) g_camMux = xSemaphoreCreateMutex();

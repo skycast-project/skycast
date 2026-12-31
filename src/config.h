@@ -1,7 +1,7 @@
 #pragma once
 #include <time.h>
 
-#define FW_VERSION    "4.1.0"
+#define FW_VERSION    "4.1.1"
 
 // Атомарная проверка локального времени без гонки Arduino getLocalTime(&t, 0):
 // в Arduino-ESP32 getLocalTime(t, 0) имеет цикл while ((millis() - start) <= 0), который

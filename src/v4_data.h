@@ -197,6 +197,7 @@ struct V4PresCal {
 void v4Init();
 void v4Tick(const Weather& wx, const tm* t, float effOutT, float homeT, int effPresMm, float presDelta3h);
 void v4FlushIfNeeded();
+void v4FlushNow();
 uint32_t v4Version();
 
 // ---------- MQTT ----------

@@ -14,10 +14,28 @@
 #include <ESPAsyncWebServer.h>
 
 static const size_t BACKUP_MAX_BYTES = 49152;
+static volatile bool g_backupForceFlush = false;
+
+bool backupTakeForceFlush() {
+  if (!g_backupForceFlush) return false;
+  g_backupForceFlush = false;
+  return true;
+}
+
+bool backupHasForceFlush() {
+  return g_backupForceFlush;
+}
 
 static void restartAfterRestore(uint32_t ms) {
   xTaskCreate([](void* p) {
-    vTaskDelay(pdMS_TO_TICKS((uint32_t)(uintptr_t)p));
+    uint32_t waitMs = (uint32_t)(uintptr_t)p;
+    vTaskDelay(pdMS_TO_TICKS(waitMs));
+    // Ждём завершения записи всех флагов в NVS / LittleFS на основном ядре (до 4 с)
+    uint32_t t0 = millis();
+    while ((settingsHasPendingSave() || backupHasForceFlush()) && (uint32_t)(millis() - t0) < 4000UL) {
+      vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    vTaskDelay(pdMS_TO_TICKS(150));
     ESP.restart();
   }, "bk_restart", 2048, (void*)(uintptr_t)ms, 1, nullptr);
 }
@@ -78,6 +96,8 @@ String backupBuildJson() {
   st["iconStyle"]    = g_iconStyle;
   st["weatherTheme"]    = g_weatherTheme;
   st["uiTheme"]         = g_uiTheme;
+  st["lcdPclkIdx"]      = g_lcdPclkIdx;
+  st["wifiTxIdx"]       = g_wifiTxIdx;
   st["screenMask"]      = g_screenMask;
   st["autoCarouselSec"] = g_autoCarouselSec;
   JsonArray calEv = st["calEvents"].to<JsonArray>();
@@ -193,6 +213,8 @@ static bool applyBackupJson(const char* body, String& err) {
     if (!st["iconStyle"].isNull())    iconsSetStyle((uint8_t)st["iconStyle"].as<int>());
     if (!st["weatherTheme"].isNull())    g_weatherTheme = min((int)st["weatherTheme"].as<int>(), WEATHER_THEME_COUNT - 1);
     if (!st["uiTheme"].isNull())         g_uiTheme      = min((int)st["uiTheme"].as<int>(), UI_THEME_COUNT - 1);
+    if (!st["lcdPclkIdx"].isNull())      g_lcdPclkIdx   = (uint8_t)constrain(st["lcdPclkIdx"].as<int>(), 0, LCD_PCLK_COUNT - 1);
+    if (!st["wifiTxIdx"].isNull())       g_wifiTxIdx    = (uint8_t)constrain(st["wifiTxIdx"].as<int>(), 0, WIFI_TX_COUNT - 1);
     if (!st["screenMask"].isNull())      g_screenMask = (uint64_t)(st["screenMask"].as<uint64_t>() | 1ULL);
     if (!st["autoCarouselSec"].isNull()) g_autoCarouselSec = min((int)st["autoCarouselSec"].as<int>(), 600);
     JsonArrayConst calEv = st["calEvents"].as<JsonArrayConst>();
@@ -252,6 +274,7 @@ static bool applyBackupJson(const char* body, String& err) {
   smartImportJson(doc["smart"].as<JsonObjectConst>());
   extraImportJson(doc["v3"].as<JsonObjectConst>());
   v4ImportJson(doc["v4"].as<JsonObjectConst>());
+  g_backupForceFlush = true;
   return true;
 }
 
@@ -279,6 +302,6 @@ void backupRegisterWeb(AsyncWebServer& srv) {
     [](AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
       if (total == 0 || total > BACKUP_MAX_BYTES) return;
       if (index == 0) r->_tempObject = calloc(total + 1, 1);
-      if (r->_tempObject) memcpy((uint8_t*)r->_tempObject + index, data, len);
+      if (r->_tempObject && index + len <= total) memcpy((uint8_t*)r->_tempObject + index, data, len);
     });
 }

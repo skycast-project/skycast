@@ -588,7 +588,7 @@ void wsensorsRegisterWeb(AsyncWebServer& srv) {
     [](AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
       if (total == 0 || total > WS_BODY_MAX) return;
       if (index == 0) r->_tempObject = calloc(total + 1, 1);
-      if (r->_tempObject) memcpy((uint8_t*)r->_tempObject + index, data, len);
+      if (r->_tempObject && index + len <= total) memcpy((uint8_t*)r->_tempObject + index, data, len);
     });
 
   // ---- страница настроек ----

@@ -96,6 +96,8 @@ struct PomodoroState {
 void extraInit();
 // Безопасная отложенная запись /v3_state.json + секундный тик Помодоро/брифинга/батареек (вызывать в loop())
 void extraTick(const Weather& wx, const tm* t);
+// Принудительная немедленная запись /v3_state.json (перед перезагрузкой / после восстановления бэкапа)
+void extraFlushNow();
 // Фоновый сетевой опрос (вызывается из netWorkerTask на Core 0!)
 void extraBackgroundPoll();
 // Регистрация веб-маршрутов (/settings/v3, /api/v3, /api/todo, /api/habit, /api/away, /api/touch, /api/pomodoro)
