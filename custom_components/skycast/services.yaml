@@ -1,0 +1,96 @@
+send_command:
+  name: Отправить команду
+  description: Отправляет команду управления на станцию SKYCAST (/api/cmd).
+  fields:
+    command:
+      name: Команда
+      description: Имя команды (main, clock, info, smart, weather, morning, drawer, wxtheme, uitheme, clklay, brightness, reboot и др.).
+      required: true
+      example: "info"
+      selector:
+        text:
+    value:
+      name: Значение
+      description: Необязательное числовое значение параметра v (например, индекс темы или яркость 5..100).
+      required: false
+      example: 1
+      selector:
+        number:
+          min: -1
+          max: 600
+    host:
+      name: Адрес станции
+      description: Необязательно — если добавлено несколько станций SKYCAST.
+      required: false
+      selector:
+        text:
+
+start_timer:
+  name: Кухонный таймер
+  description: Запускает (1..180 мин) или останавливает (0) кухонный таймер на экране SKYCAST.
+  fields:
+    minutes:
+      name: Минуты
+      description: Длительность таймера в минутах (0 — остановить).
+      required: true
+      default: 10
+      selector:
+        number:
+          min: 0
+          max: 180
+          unit_of_measurement: мин
+    host:
+      name: Адрес станции
+      required: false
+      selector:
+        text:
+
+add_shopping:
+  name: Добавить в список покупок
+  description: Добавляет одну или несколько позиций (через запятую) на экран «Покупки».
+  fields:
+    items:
+      name: Товары
+      description: Например «молоко, хлеб, сыр».
+      required: true
+      example: "молоко, хлеб"
+      selector:
+        text:
+    host:
+      name: Адрес станции
+      required: false
+      selector:
+        text:
+
+add_todo:
+  name: Добавить дело
+  description: Добавляет новую задачу на экран «Дела и заметки».
+  fields:
+    text:
+      name: Текст задачи
+      required: true
+      example: "Полить цветы"
+      selector:
+        text:
+    host:
+      name: Адрес станции
+      required: false
+      selector:
+        text:
+
+set_pinned_note:
+  name: Закреплённая заметка
+  description: Устанавливает или очищает закреплённую заметку на главном экране погоды.
+  fields:
+    text:
+      name: Текст заметки
+      description: Оставьте пустым, чтобы убрать заметку.
+      required: false
+      example: "Не забыть зонт!"
+      selector:
+        text:
+    host:
+      name: Адрес станции
+      required: false
+      selector:
+        text:

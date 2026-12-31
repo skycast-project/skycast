@@ -12,7 +12,7 @@
 #define SD_SCK_PIN   12
 #define SD_MISO_PIN  13
 
-// I2S -> PCM5102 (пины из рабочих настроек MiniWebRadio; GPIO 0 - BCLK)
+// I2S -> PCM5102 / MAX98357 (GPIO 0 - BCLK, GPIO 18 - LRC, GPIO 17 - DOUT)
 #define I2S_BCLK_PIN 0
 #define I2S_LRC_PIN  18
 #define I2S_DOUT_PIN 17

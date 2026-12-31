@@ -9,7 +9,15 @@ void uiShowMain();                                        // очистить и
 void uiTickClock(const tm* t);                            // вызывать часто; nullptr - время не синхронизировано
 void uiDrawWeather(const Weather& w);                     // перерисовать блок погоды
 void uiFooter(const char* left, bool error);              // строка состояния внизу слева
-void uiAlarmShow(int hour, int minute);                   // экран сработавшего будильника
+void uiAlarmShow(int hour, int minute);                   // экран сработавшего будильника (с кнопками Snooze/Стоп)
+int  uiAlarmTouch(int x, int y);                          // 5 = отложить 5 мин, 10 = отложить 10 мин, 0 = выключить, -1 = мимо
+
+// Полноэкранная карточка уведомления/тревоги (HA alert, кухонный таймер, Telegram /say)
+void uiAlertOverlay(const char* title, const char* body, bool urgent);
+bool uiAlertTouch(int x, int y);                          // true = нажата кнопка "Закрыть"
+
+// Строка активного таймера / Snooze в подвале главного экрана (пустая строка = убрать)
+void uiSetTimerBadge(const char* badge);
 
 // Большая температура главного экрана с внешнего датчика (MQTT) вместо погоды из интернета.
 // Число выводится с десятыми ("21.4"), без округления до целых.
@@ -25,9 +33,6 @@ void uiSetMainHumPres(bool humHas, float hum, bool presHas, float presMmHg, bool
 
 // IP-адрес станции: всегда показывается справа внизу на главном экране (пустая строка - скрыть)
 void uiSetIp(const char* ip);
-
-// Кнопка радио в шапке главного экрана: подсвечена, пока радио играет.
-// redraw = true - сразу перерисовать (только если сейчас показан главный экран)
 
 // Предпросмотр иконки набора на экране настроек: тот же путь вывода, что и на главном экране
 // (заливка по коду погоды или как есть), 1:1. style - номер набора (icons.h).

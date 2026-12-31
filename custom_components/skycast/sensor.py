@@ -1,8 +1,10 @@
-"""Сущности-датчики SKYCAST."""
+"""Сущности-датчики SKYCAST v4.1.0."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -11,7 +13,9 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
+    CONCENTRATION_PARTS_PER_MILLION,
     PERCENTAGE,
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
     UnitOfPressure,
     UnitOfSpeed,
     UnitOfTemperature,
@@ -22,29 +26,49 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .coordinator import SkycastCoordinator
 from . import SkycastConfigEntry
 from .cleanup import remove_orphans
+from .const import SCREEN_MODES
+from .coordinator import SkycastCoordinator
+
+
+def _w(data: dict) -> dict:
+    return data.get("weather") or {}
+
+
+def _disp(data: dict) -> dict:
+    return data.get("display") or {}
+
+
+def _v3(data: dict) -> dict:
+    return data.get("v3") or {}
+
+
+def _ts_utc(val: Any) -> datetime | None:
+    if isinstance(val, (int, float)) and val > 1600000000:
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    return None
 
 
 def _day_value(data: dict, idx: int, kind: str):
-    """Значение дневного прогноза: idx 0..4, kind max/min/pop."""
-    days = (data.get("weather") or {}).get("days") or []
+    days = _w(data).get("days") or []
     if idx >= len(days):
         return None
     day = days[idx] or {}
     return day.get("tmax" if kind == "max" else "tmin" if kind == "min" else "pop")
 
 
+def _mode_name(data: dict) -> str | None:
+    m = _disp(data).get("mode")
+    if isinstance(m, int) and 0 <= m < len(SCREEN_MODES):
+        return SCREEN_MODES[m][1]
+    return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class SkycastSensor(SensorEntityDescription):
-    value: Callable[[dict], float | int | None]
+    value: Callable[[dict], Any]
     attrs: Callable[[dict], dict] | None = None
-
-
-def _w(data: dict) -> dict:
-    return data.get("weather") or {}
 
 
 DESCRIPTIONS: tuple[SkycastSensor, ...] = (
@@ -61,7 +85,7 @@ DESCRIPTIONS: tuple[SkycastSensor, ...] = (
         device_class=SensorDeviceClass.HUMIDITY, state_class=SensorStateClass.MEASUREMENT,
         value=lambda d: _w(d).get("humidity")),
     SkycastSensor(
-        key="pressure", name="Давление", native_unit_of_measurement="мм рт. ст.",
+        key="pressure", name="Давление", native_unit_of_measurement=UnitOfPressure.MMHG,
         device_class=SensorDeviceClass.PRESSURE, state_class=SensorStateClass.MEASUREMENT,
         value=lambda d: _w(d).get("pressure_mmhg")),
     SkycastSensor(
@@ -69,20 +93,39 @@ DESCRIPTIONS: tuple[SkycastSensor, ...] = (
         device_class=SensorDeviceClass.WIND_SPEED, state_class=SensorStateClass.MEASUREMENT,
         value=lambda d: _w(d).get("wind_ms")),
     SkycastSensor(
+        key="wind_gust", name="Порывы ветра", native_unit_of_measurement=UnitOfSpeed.METERS_PER_SECOND,
+        device_class=SensorDeviceClass.WIND_SPEED, state_class=SensorStateClass.MEASUREMENT,
+        value=lambda d: _w(d).get("wind_gust")),
+    SkycastSensor(
         key="wind_dir", name="Направление ветра", native_unit_of_measurement="°",
-        state_class=SensorStateClass.MEASUREMENT,
+        state_class=SensorStateClass.MEASUREMENT, icon="mdi:compass-outline",
         value=lambda d: _w(d).get("wind_deg")),
     SkycastSensor(
         key="clouds", name="Облачность", native_unit_of_measurement=PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
+        state_class=SensorStateClass.MEASUREMENT, icon="mdi:cloud-percent-outline",
         value=lambda d: _w(d).get("clouds")),
     SkycastSensor(
         key="pop", name="Вероятность осадков", native_unit_of_measurement=PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
+        state_class=SensorStateClass.MEASUREMENT, icon="mdi:weather-rainy",
         value=lambda d: _w(d).get("pop_now")),
     SkycastSensor(
         key="condition", name="Состояние", icon="mdi:weather-partly-cloudy",
         value=lambda d: _w(d).get("desc")),
+    SkycastSensor(
+        key="sunrise", name="Восход солнца", device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:weather-sunset-up",
+        value=lambda d: _ts_utc(_w(d).get("sunrise"))),
+    SkycastSensor(
+        key="sunset", name="Закат солнца", device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:weather-sunset-down",
+        value=lambda d: _ts_utc(_w(d).get("sunset"))),
+    SkycastSensor(
+        key="kp_index", name="Геомагнитный индекс Kp", icon="mdi:magnet",
+        state_class=SensorStateClass.MEASUREMENT,
+        value=lambda d: _w(d).get("kp")),
+    SkycastSensor(
+        key="advice", name="Совет по погоде", icon="mdi:tshirt-crew-outline",
+        value=lambda d: _w(d).get("advice")),
 )
 
 HOME_DESCRIPTIONS: tuple[SkycastSensor, ...] = (
@@ -100,9 +143,34 @@ HOME_DESCRIPTIONS: tuple[SkycastSensor, ...] = (
         value=lambda d: ((d.get("sensors") or {}).get("home") or {}).get("pressure_hpa")),
 )
 
+DIAG_DESCRIPTIONS: tuple[SkycastSensor, ...] = (
+    SkycastSensor(
+        key="current_screen", name="Активный экран", icon="mdi:monitor-dashboard",
+        value=_mode_name),
+    SkycastSensor(
+        key="wx_source", name="Источник погоды", icon="mdi:cloud-download-outline",
+        value=lambda d: _disp(d).get("wx_src")),
+    SkycastSensor(
+        key="wifi_rssi", name="Сигнал Wi-Fi",
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH, state_class=SensorStateClass.MEASUREMENT,
+        value=lambda d: _disp(d).get("rssi")),
+    SkycastSensor(
+        key="firmware_version", name="Версия прошивки", icon="mdi:chip",
+        value=lambda d: d.get("version"),
+        attrs=lambda d: {
+            "partition": _disp(d).get("partition"),
+            "ota_ok": _disp(d).get("ota_ok"),
+            "reset_reason": _disp(d).get("reset_reason"),
+            "ip": _disp(d).get("ip"),
+            "uptime_s": d.get("uptime_s"),
+            "mqtt": _disp(d).get("mqtt"),
+        }),
+)
+
 
 def _bus(data: dict) -> list[dict]:
-    return (data.get("bus") or [])
+    return data.get("bus") or []
 
 
 def _bus_live(data: dict) -> list[dict]:
@@ -164,18 +232,49 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: SkycastConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    device = DeviceInfo(
-        identifiers={(DOMAIN, coordinator.host)},
-        name=coordinator.station_name,
-        manufacturer="DIY",
-        model="ESP32-S3 Sunton 7 inch",
-        configuration_url=coordinator.base_url,
-    )
+    device = coordinator.device_info
 
     entities: list[SkycastEntity] = [
-        SkycastEntity(coordinator, d, device) for d in DESCRIPTIONS + HOME_DESCRIPTIONS + BUS_DESCRIPTIONS
+        SkycastEntity(coordinator, d, device)
+        for d in DESCRIPTIONS + HOME_DESCRIPTIONS + BUS_DESCRIPTIONS + DIAG_DESCRIPTIONS
     ]
 
+    # Опциональные датчики v3 (AQI / CO2 / курсы валют — создаём, если станция их отдаёт)
+    v3 = _v3(coordinator.data or {})
+    if v3.get("aqi") is not None:
+        entities.append(SkycastEntity(
+            coordinator,
+            SkycastSensor(
+                key="v3_aqi", name="Качество воздуха (AQI)", device_class=SensorDeviceClass.AQI,
+                state_class=SensorStateClass.MEASUREMENT,
+                value=lambda d: _v3(d).get("aqi")),
+            device))
+    if v3.get("co2") is not None:
+        entities.append(SkycastEntity(
+            coordinator,
+            SkycastSensor(
+                key="v3_co2", name="CO₂ дома", native_unit_of_measurement=CONCENTRATION_PARTS_PER_MILLION,
+                device_class=SensorDeviceClass.CO2, state_class=SensorStateClass.MEASUREMENT,
+                value=lambda d: _v3(d).get("co2")),
+            device))
+    if v3.get("usd") is not None:
+        entities.append(SkycastEntity(
+            coordinator,
+            SkycastSensor(
+                key="v3_usd", name="Курс USD", native_unit_of_measurement="₽",
+                icon="mdi:currency-usd", state_class=SensorStateClass.MEASUREMENT,
+                value=lambda d: _v3(d).get("usd")),
+            device))
+    if v3.get("btc") is not None:
+        entities.append(SkycastEntity(
+            coordinator,
+            SkycastSensor(
+                key="v3_btc", name="Курс BTC", native_unit_of_measurement="$",
+                icon="mdi:currency-btc", state_class=SensorStateClass.MEASUREMENT,
+                value=lambda d: _v3(d).get("btc")),
+            device))
+
+    # Динамические беспроводные Wi-Fi датчики
     for item in ((coordinator.data or {}).get("sensors") or {}).get("list") or []:
         sid = item.get("id")
         if not sid:
@@ -203,8 +302,20 @@ async def async_setup_entry(
                     (i.get("humidity") for i in ((d.get("sensors") or {}).get("list") or []) if i.get("id") == k),
                     None))(sid)),
             device))
+        if item.get("batt") is not None:
+            entities.append(SkycastEntity(
+                coordinator,
+                SkycastSensor(
+                    key=f"{sid}_batt", name=f"{label}: батарея",
+                    native_unit_of_measurement=PERCENTAGE,
+                    device_class=SensorDeviceClass.BATTERY,
+                    state_class=SensorStateClass.MEASUREMENT,
+                    value=(lambda k: lambda d: next(
+                        (i.get("batt") for i in ((d.get("sensors") or {}).get("list") or []) if i.get("id") == k),
+                        None))(sid)),
+                device))
 
-    # прогноз на 5 дней: макс/мин/осадки по каждому дню
+    # Прогноз на 5 дней: макс / мин / осадки
     for i in range(5):
         for kind, name, unit, cls in (
             ("max", "макс", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
@@ -228,11 +339,14 @@ async def async_setup_entry(
 
 
 class SkycastEntity(CoordinatorEntity[SkycastCoordinator], SensorEntity):
-    """Одна сущность станции."""
+    """Одна сущность-датчик станции SKYCAST."""
 
     _attr_has_entity_name = False
+    entity_description: SkycastSensor
 
-    def __init__(self, coordinator: SkycastCoordinator, description: SkycastSensor, device: DeviceInfo) -> None:
+    def __init__(
+        self, coordinator: SkycastCoordinator, description: SkycastSensor, device: DeviceInfo
+    ) -> None:
         super().__init__(coordinator)
         self.entity_description = description
         self._attr_name = description.name

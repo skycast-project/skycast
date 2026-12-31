@@ -2,6 +2,7 @@
 #include "alarm.h"
 #include "audio_engine.h"
 #include "settings.h"
+#include "v4_data.h"
 #include <SD.h>
 
 // Порядок совпадает с настройкой g_set.chimeVoice
@@ -39,6 +40,7 @@ void chimeTick(const tm& t) {
   bool night = nightNow();
   if (!(night ? g_set.chimeNight : g_set.chimeDay)) return;
   if (alarmIsActive()) return;               // не перебиваем звонящий будильник
+  if (v4IsDndActive()) return;               // режим «Не беспокоить» глушит озвучку часа
 
   if (testing) { stopAudio(); testing = false; }
   if (play(t.tm_hour, night)) {

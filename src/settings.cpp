@@ -16,6 +16,17 @@ uint32_t g_weekdayColor = WD_COLOR_DEFAULT;    // день недели
 uint32_t g_monthColor = MONTH_COLOR_DEFAULT;   // месяц
 uint32_t g_secColor = SEC_COLOR_DEFAULT;       // секунды
 uint8_t g_textFont = 0;      // шрифт бегущей строки
+bool    g_smoothNightBr = true;
+uint8_t  g_weatherTheme = 1;  // 0 Классический, 1 Живое Небо, 2 Метео-кабина PRO, 3 Открытка, 4 Умный дашборд
+uint8_t  g_uiTheme      = 0;  // 0 Атмосферное стекло, 1 Живой фон по погоде, 2 Тёмная кабина OLED
+uint8_t  g_lcdPclkIdx   = 0;  // 0 = 12.0 МГц (240/20, ~26 Гц)
+uint8_t  g_wifiTxIdx    = 0;  // 0 = 8.5 дБм (минимум пульсаций питания)
+uint64_t g_screenMask = DEFAULT_SCREEN_MASK; // 33 экрана (можно скрывать любые в /settings)
+uint16_t g_autoCarouselSec = 0;      // автосмена экранов (0 = выкл)
+CalEvent g_calEvents[CAL_EVENT_MAX]; // важные даты / дни рождения
+
+static volatile bool g_savePending = false;
+static volatile bool g_brightAutoPending = false;
 
 static const char* NVS_NS  = "wxstation";
 static const char* NVS_KEY = "set";
@@ -71,8 +82,8 @@ void settingsSanitize(Settings& s) {
   if (!(s.tempOff >= -10 && s.tempOff <= 10)) s.tempOff = 0;
   if (!(s.humOff >= -20 && s.humOff <= 20)) s.humOff = 0;
   if (!(s.presOffMm >= -30 && s.presOffMm <= 30)) s.presOffMm = 0;
-  if (s.wxSrc > 1) s.wxSrc = 0;                    // 0 - OWM, 1 - Pirate Weather
-  if (s.wxSrc == 1 && !s.pwKey[0]) s.wxSrc = 0;     // без ключа Pirate не имеет смысла
+  if (s.wxSrc > 3) s.wxSrc = 3;                    // 0 - OWM, 1 - Pirate Weather, 2 - роутер, 3 - Open-Meteo
+  if (s.wxSrc == 1 && !s.pwKey[0]) s.wxSrc = 3;     // без ключа Pirate -> Open-Meteo
   s.brDay        = clampU8(s.brDay, 5, 100);
   s.brNight      = clampU8(s.brNight, 5, 100);
   if (s.nightStart > 1439) s.nightStart = 23 * 60;
@@ -112,6 +123,30 @@ void settingsLoad() {
   g_secColor = p.getUInt("scol", SEC_COLOR_DEFAULT) & 0xFFFFFF;
   g_textFont = p.getUChar("txtfont", 0);
   if (g_textFont >= TEXT_FONT_COUNT) g_textFont = 0;
+  g_smoothNightBr = p.getUChar("smbr", 1) != 0;
+  g_weatherTheme = p.getUChar("wxtheme", 1);
+  if (g_weatherTheme >= WEATHER_THEME_COUNT) g_weatherTheme = 1;
+  g_uiTheme = p.getUChar("uitheme", 0);
+  if (g_uiTheme >= UI_THEME_COUNT) g_uiTheme = 0;
+  g_lcdPclkIdx = p.getUChar("lcdpclk", 0);
+  if (g_lcdPclkIdx >= LCD_PCLK_COUNT) g_lcdPclkIdx = 0;
+  g_wifiTxIdx = p.getUChar("wifitx", 0);
+  if (g_wifiTxIdx >= WIFI_TX_COUNT) g_wifiTxIdx = 0;
+  if (p.isKey("scrmask64")) {
+    g_screenMask = p.getULong64("scrmask64", DEFAULT_SCREEN_MASK) | 1ULL;
+  } else if (p.isKey("scrmask32")) {
+    uint32_t old32 = p.getUInt("scrmask32", (uint32_t)DEFAULT_SCREEN_MASK);
+    g_screenMask = ((uint64_t)old32 | (DEFAULT_SCREEN_MASK & ~0x03FFFFFFULL)) | 1ULL;
+  } else {
+    uint16_t oldM = p.getUShort("scrmask", 0x3FFF);
+    g_screenMask = ((uint64_t)oldM | (DEFAULT_SCREEN_MASK & ~0x3FFFULL)) | 1ULL;
+  }
+  g_autoCarouselSec = p.getUShort("autocar", 0);
+  if (g_autoCarouselSec > 600) g_autoCarouselSec = 600;
+  if (p.getBytesLength("calev") == sizeof(g_calEvents)) {
+    p.getBytes("calev", g_calEvents, sizeof(g_calEvents));
+    for (int i = 0; i < CAL_EVENT_MAX; i++) g_calEvents[i].title[sizeof(g_calEvents[i].title) - 1] = 0;
+  }
   g_net.dhcp = p.getUChar("dhcp", 1) != 0;
   {
     String h = p.getString("bushost", "192.168.1.1");
@@ -152,6 +187,16 @@ void settingsSave() {
   p.putUInt("mcol", g_monthColor);
   p.putUInt("scol", g_secColor);
   p.putUChar("txtfont", g_textFont);
+  p.putUChar("smbr", g_smoothNightBr ? 1 : 0);
+  p.putUChar("wxtheme", g_weatherTheme);
+  p.putUChar("uitheme", g_uiTheme);
+  p.putUChar("lcdpclk", g_lcdPclkIdx);
+  p.putUChar("wifitx", g_wifiTxIdx);
+  p.putULong64("scrmask64", g_screenMask | 1ULL);
+  p.putUInt("scrmask32", (uint32_t)((g_screenMask & 0xFFFFFFFFULL) | 1ULL));
+  p.putUShort("scrmask", (uint16_t)((g_screenMask & 0xFFFFULL) | 1ULL));
+  p.putUShort("autocar", g_autoCarouselSec);
+  p.putBytes("calev", g_calEvents, sizeof(g_calEvents));
   p.putUChar("dhcp", g_net.dhcp ? 1 : 0);
   p.putString("ip", g_net.ip);
   p.putString("gw", g_net.gw);
@@ -163,6 +208,22 @@ void settingsSave() {
   p.end();
 }
 
+void settingsRequestSave() {
+  g_savePending = true;
+  g_brightAutoPending = true;
+}
+
+void settingsFlushIfNeeded() {
+  if (g_savePending) {
+    g_savePending = false;
+    settingsSave();
+  }
+  if (g_brightAutoPending) {
+    g_brightAutoPending = false;
+    brightnessAuto(false);
+  }
+}
+
 bool isNightMinutes(int m) {
   int s = g_set.nightStart, e = g_set.nightEnd;
   if (s == e) return false;                 // окно нулевой длины - ночи нет
@@ -172,7 +233,7 @@ bool isNightMinutes(int m) {
 
 bool nightNow() {
   tm t;
-  if (!getLocalTime(&t, 0)) return false;
+  if (!localTimeNow(&t)) return false;
   return isNightMinutes(t.tm_hour * 60 + t.tm_min);
 }
 
@@ -180,15 +241,27 @@ bool nightNow() {
 #if BACKLIGHT_PWM
 static bool blPwmOn = false;   // пин сейчас отдан ШИМ (иначе просто HIGH)
 #endif
+static float    blCurPct = 80.0f;
+static float    blTgtPct = 80.0f;
+static int      blAppliedPct = -1;
+static uint32_t blLastStepMs = 0;
+static float    blStepPerSec = 0.7f; // ~100 секунд на полный переход день <-> ночь
+static bool     blForcedOff  = false;
 
-void brightnessInit() {
-  pinMode(PIN_BL, OUTPUT);
-  brightnessSetPercent(g_set.brDay);
-}
-
-void brightnessSetPercent(int p) {
+static void brightnessApplyHardware(int p) {
+  if (blForcedOff) {
+#if BACKLIGHT_PWM
+    if (blPwmOn) { ledcDetach(PIN_BL); blPwmOn = false; }
+#endif
+    pinMode(PIN_BL, OUTPUT);
+    digitalWrite(PIN_BL, LOW);
+    blAppliedPct = 0;
+    return;
+  }
   if (p < 1) p = 1;
   if (p > 100) p = 100;
+  if (p == blAppliedPct) return;
+  blAppliedPct = p;
 #if BACKLIGHT_PWM
   // Максимум: пин постоянно HIGH, без ШИМ. Любой ШИМ, даже 99%, на этой плате заметно темнее,
   // потому что драйвер подсветки при каждом коротком провале заново "разгоняется".
@@ -207,7 +280,6 @@ void brightnessSetPercent(int p) {
     }
     blPwmOn = true;
   }
-  // линейно от BL_DUTY_MIN (при 1%) до 255 (при BL_FULL_PERCENT): нижние ступени теперь заметно ярче прежних
   int duty = BL_DUTY_MIN + (int)((255 - BL_DUTY_MIN) * (float)(p - 1) / (float)(BL_FULL_PERCENT - 1) + 0.5f);
   if (duty > 254) duty = 254;
   ledcWrite(PIN_BL, duty);
@@ -216,6 +288,65 @@ void brightnessSetPercent(int p) {
 #endif
 }
 
-void brightnessAuto() {
-  brightnessSetPercent(nightNow() ? g_set.brNight : g_set.brDay);
+void brightnessInit() {
+  pinMode(PIN_BL, OUTPUT);
+  blAppliedPct = -1;
+  brightnessSetPercent(g_set.brDay);
 }
+
+void brightnessSetPercent(int p) {
+  if (p < 1) p = 1;
+  if (p > 100) p = 100;
+  blCurPct = (float)p;
+  blTgtPct = (float)p;
+  blLastStepMs = millis();
+  brightnessApplyHardware(p);
+}
+
+void brightnessAuto(bool smooth) {
+  int tgt = nightNow() ? g_set.brNight : g_set.brDay;
+  if (tgt < 1) tgt = 1;
+  if (tgt > 100) tgt = 100;
+  if (!smooth || !g_smoothNightBr || blAppliedPct < 0) {
+    brightnessSetPercent(tgt);
+    return;
+  }
+  blTgtPct = (float)tgt;
+  float diff = fabsf(blTgtPct - blCurPct);
+  // Полный переход за ~120 секунд (но не медленнее 0.3%/с)
+  blStepPerSec = diff / 120.0f;
+  if (blStepPerSec < 0.3f) blStepPerSec = 0.3f;
+  blLastStepMs = millis();
+}
+
+void brightnessTick() {
+  float diff = blTgtPct - blCurPct;
+  if (fabsf(diff) < 0.25f) return;
+  uint32_t now = millis();
+  uint32_t dt = now - blLastStepMs;
+  if (dt < 400) return;
+  blLastStepMs = now;
+  float step = blStepPerSec * ((float)dt / 1000.0f);
+  if (step < 0.25f) step = 0.25f;
+  if (fabsf(diff) <= step) blCurPct = blTgtPct;
+  else blCurPct += (diff > 0 ? step : -step);
+  brightnessApplyHardware((int)lroundf(blCurPct));
+}
+
+int brightnessCurrentPercent() {
+  if (blForcedOff) return 0;
+  return blAppliedPct > 0 ? blAppliedPct : (int)lroundf(blCurPct);
+}
+
+void brightnessSetOff(bool off) {
+  if (blForcedOff == off) return;
+  blForcedOff = off;
+  blAppliedPct = -1;
+  if (off) {
+    brightnessApplyHardware(0);
+  } else {
+    brightnessAuto(false);
+  }
+}
+
+bool brightnessIsOff() { return blForcedOff; }

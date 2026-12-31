@@ -1,397 +1,670 @@
-// ============================================================
-//  Wi-Fi датчик для SKYCAST (ESP32)
-//  ------------------------------------------------------------
-//  Что делает:
-//   - читает BME280 (темп+влажность+давление), BMP280 (темп+давление)
-//     или DS18B20 (только температура, 1-Wire);
-//   - раз в N секунд отправляет значения на станцию SKYCAST:
-//       POST /api/sensor (JSON: {"id":"...","k":"...","rssi":..,"s":[{"n":"...","t":..,"h":..,"p":..}]})
-//       с резервным вариантом GET /api/sensor?id=...&n=...&t=...&h=...&p=...&k=...&rssi=...
-//   - настройка сети, ключа станции и адреса — через точку доступа
-//     "Sensor-Setup" (пароль не нужен) и страницу 192.168.4.1;
-//   - после сохранения настроек перезагружается и работает сам.
-//
-//  Подключение BME280/BMP280 (I2C):
-//      VCC -> 3.3 В, GND -> GND, SDA -> GPIO21, SCL -> GPIO22
-//  DS18B20 (необязательно):
-//      VDD -> 3.3 В, GND -> GND, DATA -> GPIO4, подтяжка 4.7 кОм к 3.3 В
-//  Светодиод статуса: GPIO2 (встроенный на большинстве плат).
-// ============================================================
-
+// ============================================================================
+//  SKYCAST Universal Wi-Fi Sensor (ESP8266 & ESP32)
+//  • Отправляет показания БЕЗ указания IP-адреса — чисто по ID датчика!
+//  • Автопоиск станций SKYCAST и часов PixelHub75E:
+//      1) слушает UDP-маячки на порту 42175 (SKYCAST-DISCOVER/1 и HUB75-DISCOVER/1)
+//         и сам шлёт активный UDP-запрос при пробуждении
+//      2) резервный поиск по mDNS (skycast.local и hub75-clock.local)
+//      3) кэширует найденные IP (до 4 устройств сразу — кормит и SKYCAST, и PixelHub75E!)
+//  • Встроенный Captive Portal (SkyCast-Sensor-XXXX -> 192.168.4.1), без secrets.h
+//  • Автоопределение: BME280, BMP280, AHT20/AHT10, DS18B20, DHT22/DHT11
+//  • Режимы питания: USB (всегда в сети + веб + OTA) и Deep Sleep (батарея)
+// ============================================================================
 #include <Arduino.h>
-#include <WiFi.h>
-#include <WebServer.h>
+#include <WiFiUdp.h>
 #include <DNSServer.h>
-#include <Preferences.h>
-#include <Wire.h>
-#include <Adafruit_BME280.h>
-#include <Adafruit_BMP280.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
-#include <HTTPClient.h>
-#include <math.h>
+#include <EEPROM.h>
 
-// ---------------- пины ----------------
-#define I2C_SDA_PIN   21
-#define I2C_SCL_PIN   22
-#define ONEWIRE_PIN   4
-#define STATUS_LED    2
+#if defined(ESP8266)
+  #include <ESP8266WiFi.h>
+  #include <ESP8266WebServer.h>
+  #include <ESP8266HTTPClient.h>
+  #include <ESP8266mDNS.h>
+  #include <Updater.h>
+  using WebSrv = ESP8266WebServer;
+  static constexpr uint8_t PIN_CONFIG_BTN = 0;  // D3 / FLASH
+#else
+  #include <WiFi.h>
+  #include <WebServer.h>
+  #include <HTTPClient.h>
+  #include <ESPmDNS.h>
+  #include <Update.h>
+  using WebSrv = WebServer;
+  static constexpr uint8_t PIN_CONFIG_BTN = 0;  // BOOT
+#endif
 
-// ---------------- настройки по умолчанию ----------------
-static const char *AP_SSID = "Sensor-Setup";
+#include "sensors.h"
 
-Preferences prefs;
-WebServer web(80);
-DNSServer dns;
+static constexpr uint16_t DISCOVER_PORT = 42175;
+static constexpr int      MAX_TARGETS   = 4;
+static constexpr uint32_t CFG_MAGIC     = 0x53435332UL; // "SCS2"
+static constexpr uint32_t RTC_MAGIC     = 0x53435232UL; // "SCR2"
 
-String cfgSsid, cfgPass, cfgServer, cfgId, cfgSubName, cfgKey;
-uint16_t cfgPort = 80;
-uint32_t cfgInterval = 60;      // секунд
+struct SensorCfg {
+  uint32_t magic;
+  char     ssid[33];
+  char     pass[65];
+  char     sensorId[17];
+  char     secretKey[24];
+  char     host1[33];     // по умолчанию skycast
+  char     host2[33];     // по умолчанию hub75-clock (необязательно)
+  uint8_t  sleepMode;     // 0 = USB (онлайн + веб + OTA), 1 = Deep Sleep
+  uint16_t intervalSec;   // USB: интервал отправки, с (10..3600)
+  uint16_t sleepMin;      // Deep Sleep: сон, мин (1..60)
+  uint8_t  dhtMode;       // 0=выкл, 1=авто(DHT22), 2=DHT22, 3=DHT11
+  uint8_t  preferDs18;    // 1 = брать T с DS18B20 при наличии I2C
+  float    battMaxV;      // 0 = выкл; на ESP8266 напряжение при A0=1023 (напр. 4.50 В)
+  float    offT, offH, offP;
+  uint32_t crc;
+};
 
-Adafruit_BME280 bme;
-Adafruit_BMP280 bmp;
-OneWire oneWire(ONEWIRE_PIN);
-DallasTemperature ds18(&oneWire);
+struct TargetCache {
+  uint32_t magic;
+  uint8_t  count;
+  uint8_t  pad[3];
+  uint32_t ips[MAX_TARGETS];
+  uint32_t crc;
+};
 
-enum SensorKind { SK_NONE, SK_BME280, SK_BMP280, SK_DS18B20 };
-SensorKind kind = SK_NONE;
-uint8_t i2cAddr = 0;
+#if defined(ESP32)
+  RTC_DATA_ATTR static TargetCache g_esp32RtcCache;
+#endif
 
-bool apMode = false;
-uint32_t lastSend = 0;
-uint32_t sentOk = 0, sentErr = 0;
-String lastStatus = "ожидание";
+static SensorCfg cfg;
+static IPAddress targetIps[MAX_TARGETS];
+static uint32_t  targetSeenMs[MAX_TARGETS];
+static int       targetCount = 0;
 
-static String jsonEscape(const String &s) {
-  String out;
-  out.reserve(s.length() + 8);
-  for (size_t i = 0; i < s.length(); i++) {
-    char c = s[i];
-    if (c == '\\') out += "\\\\";
-    else if (c == '"') out += "\\\"";
-    else if (c == '\n') out += "\\n";
-    else if (c == '\r') out += "\\r";
-    else out += c;
-  }
-  return out;
+static WiFiUDP   udp;
+static WebSrv    server(80);
+static DNSServer dns;
+static bool      apMode = false;
+static bool      forceWebMode = false;
+
+static Sensors::Reading lastRead;
+static float    lastBattV = NAN;
+static uint32_t lastSendMs = 0;
+static int      lastHttpCode = 0;
+static String   lastSendInfo = "ещё не отправлялось";
+static String   apSsid;
+
+static uint32_t chipShortId() {
+#if defined(ESP8266)
+  return (uint32_t)(ESP.getChipId() & 0xFFFF);
+#else
+  return (uint32_t)(ESP.getEfuseMac() & 0xFFFF);
+#endif
 }
 
-static String urlEncode(const String &s) {
-  static const char *hex = "0123456789ABCDEF";
-  String out;
-  out.reserve(s.length() * 3);
-  for (size_t i = 0; i < s.length(); i++) {
-    uint8_t c = (uint8_t)s[i];
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-        c == '-' || c == '_' || c == '.' || c == '~') {
-      out += (char)c;
-    } else if (c == ' ') {
-      out += "%20";
-    } else {
-      out += '%';
-      out += hex[(c >> 4) & 0x0F];
-      out += hex[c & 0x0F];
-    }
-  }
-  return out;
-}
-
-// ---------------- сохранение настроек ----------------
-void loadConfig() {
-  prefs.begin("sensor", true);
-  cfgSsid     = prefs.getString("ssid", "");
-  cfgPass     = prefs.getString("pass", "");
-  cfgServer   = prefs.getString("server", "192.168.1.172");
-  cfgPort     = (uint16_t)prefs.getUInt("port", 80);
-  cfgId       = prefs.getString("id", "sensor1");
-  cfgSubName  = prefs.getString("sub", "");
-  cfgKey      = prefs.getString("key", "");
-  cfgInterval = prefs.getUInt("interval", 60);
-  prefs.end();
-
-  cfgId.trim();
-  cfgSubName.trim();
-  cfgKey.trim();
-  if (cfgId.length() == 0) cfgId = "sensor1";
-  if (cfgPort == 0) cfgPort = 80;
-  if (cfgInterval < 10) cfgInterval = 10;
-  if (cfgInterval > 3600) cfgInterval = 3600;
-}
-
-void saveConfig(const String &ssid, const String &pass, const String &server, uint16_t port,
-                const String &id, const String &subName, const String &key, uint32_t interval) {
-  prefs.begin("sensor", false);
-  prefs.putString("ssid", ssid);
-  prefs.putString("pass", pass);
-  prefs.putString("server", server);
-  prefs.putUInt("port", port);
-  prefs.putString("id", id);
-  prefs.putString("sub", subName);
-  prefs.putString("key", key);
-  prefs.putUInt("interval", interval);
-  prefs.end();
-}
-
-// ---------------- веб-страница настройки ----------------
-String htmlPage() {
-  String h = F("<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>"
-               "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-               "<title>Wi-Fi датчик SKYCAST</title><style>"
-               "body{font-family:system-ui,Arial;margin:0;background:#111;color:#eee}"
-               ".wrap{max-width:440px;margin:20px auto;padding:0 14px}"
-               "h1{font-size:20px}label{display:block;margin:12px 0 4px;color:#9cf}"
-               "input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #444;"
-               "background:#1b1b1b;color:#eee;font-size:16px}"
-               "button{margin-top:18px;width:100%;padding:12px;border:0;border-radius:8px;"
-               "background:#27ae60;color:#fff;font-size:16px}"
-               ".hint{color:#888;font-size:13px;margin-top:8px}</style></head><body>"
-               "<div class='wrap'><h1>Wi-Fi датчик SKYCAST</h1>"
-               "<form method='POST' action='/save'>");
-  h += "<label>Wi-Fi сеть (2.4 ГГц)</label><input name='ssid' value='" + jsonEscape(cfgSsid) + "'>";
-  h += "<label>Пароль Wi-Fi</label><input name='pass' type='password' value='" + jsonEscape(cfgPass) + "'>";
-  h += "<label>IP станции SKYCAST</label><input name='server' value='" + jsonEscape(cfgServer) + "'>";
-  h += "<label>Порт станции</label><input name='port' type='number' min='1' max='65535' value='" + String(cfgPort) + "'>";
-  h += "<label>Узел (id)</label><input name='id' value='" + jsonEscape(cfgId) + "'>";
-  h += "<label>Имя датчика (n, пусто = авто)</label><input name='sub' value='" + jsonEscape(cfgSubName) + "'>";
-  h += "<label>Ключ приёма станции (k)</label><input name='key' type='password' value='" + jsonEscape(cfgKey) + "'>";
-  h += "<label>Интервал отправки, сек</label><input name='interval' type='number' min='10' max='3600' value='" + String(cfgInterval) + "'>";
-  h += "<button type='submit'>Сохранить и перезагрузить</button></form>"
-       "<p class='hint'>В SKYCAST датчик появится под ключом <code>id/n</code> на странице <code>/settings/sensors</code>.</p>"
-       "<p class='hint'>Найдено: ";
-  h += (kind == SK_BME280 ? "BME280" : kind == SK_BMP280 ? "BMP280" :
-        kind == SK_DS18B20 ? "DS18B20" : "нет");
-  h += " | отправлено: " + String(sentOk) + ", ошибок: " + String(sentErr) +
-       " | статус: " + jsonEscape(lastStatus) + "</p></div></body></html>";
+static uint32_t fnv1a(const uint8_t *p, size_t n) {
+  uint32_t h = 2166136261UL;
+  for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 16777619UL; }
   return h;
 }
 
-void handleRoot() { web.send(200, "text/html; charset=utf-8", htmlPage()); }
-
-void handleSave() {
-  String ssid = web.arg("ssid");
-  String pass = web.arg("pass");
-  String server = web.arg("server");
-  uint16_t port = (uint16_t)web.arg("port").toInt();
-  String id = web.arg("id");
-  String subName = web.arg("sub");
-  String key = web.arg("key");
-  uint32_t interval = web.arg("interval").toInt();
-
-  server.trim();
-  id.trim();
-  subName.trim();
-  key.trim();
-  if (port == 0) port = 80;
-  if (id.length() == 0) id = "sensor1";
-  if (interval < 10) interval = 10;
-  if (interval > 3600) interval = 3600;
-
-  saveConfig(ssid, pass, server, port, id, subName, key, interval);
-  web.send(200, "text/html; charset=utf-8",
-           "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-           "<meta http-equiv='refresh' content='6;url=/'></head>"
-           "<body style='font-family:sans-serif'><h2>Сохранено</h2>"
-           "<p>Перезагрузка и подключение к сети…</p></body></html>");
-  delay(800);
-  ESP.restart();
+static String cleanId(const String &in) {
+  String o;
+  for (unsigned i = 0; i < in.length() && o.length() < 16; ++i) {
+    char c = in[i];
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') o += c;
+  }
+  return o;
 }
 
-// ---------------- поиск датчика ----------------
-void initSensors() {
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  if (bme.begin(0x76) || bme.begin(0x77)) {
-    kind = SK_BME280;
-    i2cAddr = 0x76;
-    Serial.println("BME280");
-    return;
+static String htmlEsc(const String &s) {
+  String o; o.reserve(s.length() + 8);
+  for (unsigned i = 0; i < s.length(); ++i) {
+    char c = s[i];
+    if (c == '&') o += F("&amp;");
+    else if (c == '<') o += F("&lt;");
+    else if (c == '>') o += F("&gt;");
+    else if (c == '"') o += F("&quot;");
+    else o += c;
   }
-  if (bmp.begin(0x76) || bmp.begin(0x77)) {
-    kind = SK_BMP280;
-    i2cAddr = 0x76;
-    Serial.println("BMP280");
-    return;
-  }
-  ds18.begin();
-  if (ds18.getDeviceCount() > 0) {
-    kind = SK_DS18B20;
-    Serial.println("DS18B20");
-    return;
-  }
-  kind = SK_NONE;
-  Serial.println("Датчик не найден");
+  return o;
 }
 
-static String defaultSubName() {
-  if (cfgSubName.length() > 0) return cfgSubName;
-  switch (kind) {
-    case SK_BME280: return "bme1";
-    case SK_BMP280: return "bmp1";
-    case SK_DS18B20: return "ds1";
-    default: return "s1";
+static void defaultConfig() {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = CFG_MAGIC;
+  snprintf(cfg.sensorId, sizeof(cfg.sensorId), "sens-%04x", (unsigned)chipShortId());
+  strlcpy(cfg.host1, "skycast", sizeof(cfg.host1));
+  strlcpy(cfg.host2, "hub75-clock", sizeof(cfg.host2));
+  cfg.sleepMode = 0;
+  cfg.intervalSec = 60;
+  cfg.sleepMin = 5;
+  cfg.dhtMode = 1;
+  cfg.preferDs18 = 0;
+  cfg.battMaxV = 0.0f;
+  cfg.offT = cfg.offH = cfg.offP = 0.0f;
+}
+
+static void loadConfig() {
+  EEPROM.begin(512);
+  EEPROM.get(0, cfg);
+  uint32_t expected = fnv1a((const uint8_t *)&cfg, sizeof(cfg) - sizeof(cfg.crc));
+  if (cfg.magic != CFG_MAGIC || cfg.crc != expected) {
+    defaultConfig();
+  } else {
+    cfg.ssid[32] = 0; cfg.pass[64] = 0; cfg.sensorId[16] = 0;
+    cfg.secretKey[23] = 0; cfg.host1[32] = 0; cfg.host2[32] = 0;
+    if (!strlen(cfg.sensorId)) snprintf(cfg.sensorId, sizeof(cfg.sensorId), "sens-%04x", (unsigned)chipShortId());
+    if (!strlen(cfg.host1)) strlcpy(cfg.host1, "skycast", sizeof(cfg.host1));
+    cfg.intervalSec = constrain(cfg.intervalSec, (uint16_t)10, (uint16_t)3600);
+    cfg.sleepMin = constrain(cfg.sleepMin, (uint16_t)1, (uint16_t)60);
+    if (cfg.dhtMode > 3) cfg.dhtMode = 1;
   }
 }
 
-bool readValues(float &t, float &h, float &p) {
-  switch (kind) {
-    case SK_BME280:
-      t = bme.readTemperature();
-      h = bme.readHumidity();
-      p = bme.readPressure() / 100.0f;   // Па -> гПа (как ждёт /api/sensor у SKYCAST)
-      if (!isnan(t) && (t < -80.0f || t > 100.0f)) t = NAN;
-      if (!isnan(h) && (h < 0.0f || h > 100.0f)) h = NAN;
-      if (!isnan(p) && (p < 300.0f || p > 1100.0f)) p = NAN;
-      return !isnan(t) || !isnan(h) || !isnan(p);
-    case SK_BMP280:
-      t = bmp.readTemperature();
-      h = NAN;
-      p = bmp.readPressure() / 100.0f;
-      if (!isnan(t) && (t < -80.0f || t > 100.0f)) t = NAN;
-      if (!isnan(p) && (p < 300.0f || p > 1100.0f)) p = NAN;
-      return !isnan(t) || !isnan(p);
-    case SK_DS18B20:
-      ds18.requestTemperatures();
-      t = ds18.getTempCByIndex(0);
-      h = NAN;
-      p = NAN;
-      return isfinite(t) && t > -80.0f && t < 100.0f;
-    default:
-      return false;
-  }
+static void saveConfig() {
+  cfg.magic = CFG_MAGIC;
+  cfg.crc = fnv1a((const uint8_t *)&cfg, sizeof(cfg) - sizeof(cfg.crc));
+  EEPROM.put(0, cfg);
+  EEPROM.commit();
 }
 
-static String baseUrl() {
-  String host = cfgServer;
-  if (host.startsWith("http://")) host.remove(0, 7);
-  while (host.endsWith("/")) host.remove(host.length() - 1);
-  if (cfgPort != 80 && host.indexOf(':') < 0) {
-    host += ":" + String(cfgPort);
-  }
-  return "http://" + host + "/api/sensor";
+// ---------- RTC кэш найденных станций (переживает Deep Sleep) ----------
+static void saveRtcTargets() {
+  TargetCache rc{};
+  rc.magic = RTC_MAGIC;
+  rc.count = (uint8_t)min(targetCount, MAX_TARGETS);
+  for (int i = 0; i < rc.count; ++i) rc.ips[i] = (uint32_t)targetIps[i];
+  rc.crc = fnv1a((const uint8_t *)&rc, sizeof(rc) - sizeof(rc.crc));
+#if defined(ESP8266)
+  ESP.rtcUserMemoryWrite(64, (uint32_t *)&rc, sizeof(rc));
+#else
+  g_esp32RtcCache = rc;
+#endif
 }
 
-void sendValues() {
-  float t = NAN, h = NAN, p = NAN;
-  if (!readValues(t, h, p)) {
-    sentErr++;
-    lastStatus = "нет данных датчика";
-    return;
-  }
-
-  const String sub = defaultSubName();
-  const int rssi = (WiFi.status() == WL_CONNECTED) ? (int)WiFi.RSSI() : 0;
-  const String url = baseUrl();
-
-  String body = "{\"id\":\"" + jsonEscape(cfgId) + "\"";
-  if (cfgKey.length() > 0) body += ",\"k\":\"" + jsonEscape(cfgKey) + "\"";
-  body += ",\"rssi\":" + String(rssi) + ",\"s\":[{\"n\":\"" + jsonEscape(sub) + "\"";
-  if (!isnan(t)) body += ",\"t\":" + String(t, 2);
-  if (!isnan(h)) body += ",\"h\":" + String(h, 1);
-  if (!isnan(p)) body += ",\"p\":" + String(p, 1);
-  body += "}]}";
-
-  HTTPClient http;
-  http.setTimeout(6000);
-  http.setReuse(false);
-  int code = -1;
-
-  if (http.begin(url)) {
-    http.addHeader("Content-Type", "application/json");
-    code = http.POST(body);
-    http.end();
-  }
-
-  // Запасной вариант GET /api/sensor если POST не принят
-  if (code < 200 || code >= 300) {
-    String getUrl = url + "?id=" + urlEncode(cfgId) + "&n=" + urlEncode(sub) + "&rssi=" + String(rssi);
-    if (cfgKey.length() > 0) getUrl += "&k=" + urlEncode(cfgKey);
-    if (!isnan(t)) getUrl += "&t=" + String(t, 2);
-    if (!isnan(h)) getUrl += "&h=" + String(h, 1);
-    if (!isnan(p)) getUrl += "&p=" + String(p, 1);
-    if (http.begin(getUrl)) {
-      code = http.GET();
-      http.end();
+static void loadRtcTargets() {
+  TargetCache rc{};
+#if defined(ESP8266)
+  if (!ESP.rtcUserMemoryRead(64, (uint32_t *)&rc, sizeof(rc))) return;
+#else
+  rc = g_esp32RtcCache;
+#endif
+  uint32_t expected = fnv1a((const uint8_t *)&rc, sizeof(rc) - sizeof(rc.crc));
+  if (rc.magic != RTC_MAGIC || rc.crc != expected || rc.count > MAX_TARGETS) return;
+  targetCount = 0;
+  for (int i = 0; i < rc.count; ++i) {
+    IPAddress ip(rc.ips[i]);
+    if (ip != INADDR_NONE && ip != IPAddress(0, 0, 0, 0)) {
+      targetIps[targetCount] = ip;
+      targetSeenMs[targetCount] = millis();
+      ++targetCount;
     }
   }
+}
 
-  if (code >= 200 && code < 300) {
-    sentOk++;
-    lastStatus = "HTTP " + String(code);
-  } else {
-    sentErr++;
-    lastStatus = "ошибка " + String(code);
+static bool addTargetIp(const IPAddress &ip) {
+  if (ip == INADDR_NONE || ip == IPAddress(0, 0, 0, 0)) return false;
+  for (int i = 0; i < targetCount; ++i) {
+    if (targetIps[i] == ip) {
+      targetSeenMs[i] = millis();
+      return false;
+    }
   }
-  Serial.printf("SKYCAST %s -> %d (ok %lu / err %lu)\n", url.c_str(), code,
-                (unsigned long)sentOk, (unsigned long)sentErr);
+  if (targetCount < MAX_TARGETS) {
+    targetIps[targetCount] = ip;
+    targetSeenMs[targetCount] = millis();
+    ++targetCount;
+  } else {
+    int oldest = 0;
+    for (int i = 1; i < MAX_TARGETS; ++i)
+      if (targetSeenMs[i] < targetSeenMs[oldest]) oldest = i;
+    targetIps[oldest] = ip;
+    targetSeenMs[oldest] = millis();
+  }
+  saveRtcTargets();
+  Serial.printf("sensor: найдена станция -> %s\n", ip.toString().c_str());
+  return true;
 }
 
-// ---------------- точка доступа ----------------
-void startAP() {
+static void sendUdpProbe() {
+  IPAddress bcast(255, 255, 255, 255);
+  const char *probe = "SKYCAST-PROBE/1";
+  udp.beginPacket(bcast, DISCOVER_PORT);
+  udp.write((const uint8_t *)probe, strlen(probe));
+  udp.endPacket();
+}
+
+static bool pollUdpDiscover() {
+  int sz = udp.parsePacket();
+  if (sz <= 0) return false;
+  char buf[36];
+  int n = udp.read(buf, min(sz, (int)sizeof(buf) - 1));
+  if (n <= 0) return false;
+  buf[n] = 0;
+  if (strncmp(buf, "SKYCAST-DISCOVER/1", 18) == 0 ||
+      strncmp(buf, "HUB75-DISCOVER/1", 16) == 0) {
+    return addTargetIp(udp.remoteIP());
+  }
+  return false;
+}
+
+static bool resolveOneHost(const char *h) {
+  if (!h || !h[0]) return false;
+  String host = String(h);
+  host.trim();
+  if (!host.length()) return false;
+  if (!host.endsWith(".local")) host += ".local";
+  IPAddress ip;
+  if (WiFi.hostByName(host.c_str(), ip)) {
+    addTargetIp(ip);
+    return true;
+  }
+  return false;
+}
+
+static bool resolveMdnsTargets() {
+  bool any = false;
+  if (resolveOneHost(cfg.host1)) any = true;
+  if (resolveOneHost(cfg.host2)) any = true;
+  return any;
+}
+
+static float readBatteryV() {
+  if (cfg.battMaxV <= 0.05f) return NAN;
+#if defined(ESP8266)
+  long sum = 0;
+  for (int i = 0; i < 8; ++i) { sum += analogRead(A0); delay(2); }
+  float v = ((float)sum / 8.0f) * cfg.battMaxV / 1023.0f;
+  return (isfinite(v) && v >= 0.5f && v <= 6.0f) ? v : NAN;
+#else
+  return NAN;
+#endif
+}
+
+static void refreshMeasurements() {
+  lastRead = Sensors::readAll(cfg.dhtMode, cfg.preferDs18 != 0);
+  if (lastRead.hasT) lastRead.t += cfg.offT;
+  if (lastRead.hasH) lastRead.h = constrain(lastRead.h + cfg.offH, 0.f, 100.f);
+  if (lastRead.hasP) lastRead.pHpa = constrain(lastRead.pHpa + cfg.offP, 300.f, 1100.f);
+  lastBattV = readBatteryV();
+}
+
+static void blinkLed(int times = 1, int ms = 40) {
+#ifdef LED_BUILTIN
+  pinMode(LED_BUILTIN, OUTPUT);
+  for (int i = 0; i < times; ++i) {
+    digitalWrite(LED_BUILTIN, LOW);
+    delay(ms);
+    digitalWrite(LED_BUILTIN, HIGH);
+    if (i + 1 < times) delay(ms);
+  }
+#else
+  (void)times; (void)ms;
+#endif
+}
+
+static bool sendToTargetIp(const IPAddress &ip, const String &query, int &outCode) {
+  WiFiClient client;
+  HTTPClient http;
+  String url = "http://" + ip.toString() + "/api/sensor?" + query;
+  http.setTimeout(3500);
+  if (!http.begin(client, url)) { outCode = -1; return false; }
+  outCode = http.GET();
+  http.end();
+  return outCode == 200;
+}
+
+static bool sendMeasurements() {
+  refreshMeasurements();
+  if (!lastRead.hasT && !lastRead.hasH && !lastRead.hasP && !isfinite(lastBattV)) {
+    lastSendInfo = "нет показаний датчиков (проверьте подключение)";
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    lastSendInfo = "нет Wi-Fi";
+    return false;
+  }
+
+  String q = "id=" + String(cfg.sensorId) + "&n=sens&rssi=" + String(WiFi.RSSI());
+  if (strlen(cfg.secretKey)) q += "&k=" + String(cfg.secretKey);
+  if (lastRead.hasT) q += "&t=" + String(lastRead.t, 2);
+  if (lastRead.hasH) q += "&h=" + String(lastRead.h, 1);
+  if (lastRead.hasP) q += "&p=" + String(lastRead.pHpa, 1);
+  if (isfinite(lastBattV)) q += "&b=" + String(lastBattV, 2);
+
+  if (targetCount == 0) {
+    sendUdpProbe();
+    uint32_t w0 = millis();
+    while (millis() - w0 < 1500 && targetCount == 0) { pollUdpDiscover(); delay(20); }
+    if (targetCount == 0) resolveMdnsTargets();
+  }
+  if (targetCount == 0) {
+    lastSendInfo = "станции ещё не найдены (жду UDP 42175 / mDNS…)";
+    return false;
+  }
+
+  int okCount = 0;
+  int code = 0;
+  String okList;
+  for (int i = 0; i < targetCount; ++i) {
+    if (sendToTargetIp(targetIps[i], q, code)) {
+      ++okCount;
+      if (okList.length()) okList += ", ";
+      okList += targetIps[i].toString();
+    }
+  }
+  lastHttpCode = code;
+  lastSendMs = millis();
+  if (okCount > 0) {
+    lastSendInfo = "✓ отправлено на " + okList + " (HTTP 200)";
+    blinkLed(1, 35);
+    return true;
+  }
+
+  // Повторный поиск, если IP станции сменился
+  targetCount = 0;
+  sendUdpProbe();
+  uint32_t w0 = millis();
+  while (millis() - w0 < 1500) { pollUdpDiscover(); delay(20); }
+  resolveMdnsTargets();
+  for (int i = 0; i < targetCount; ++i) {
+    if (sendToTargetIp(targetIps[i], q, code)) {
+      lastHttpCode = code;
+      lastSendMs = millis();
+      lastSendInfo = "✓ отправлено на " + targetIps[i].toString() + " (HTTP 200)";
+      blinkLed(1, 35);
+      return true;
+    }
+  }
+  lastSendInfo = "ошибка отправки (код " + String(code) + "), ищу станции заново…";
+  return false;
+}
+
+// ---------- Веб-интерфейс датчика ----------
+static void sendMainPage() {
+  String h;
+  h.reserve(6800);
+  h += F("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
+         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+         "<title>SKYCAST Sensor</title><style>"
+         "body{margin:0;padding:14px;background:#090d18;color:#eaf2ff;font:15px/1.45 system-ui,sans-serif}"
+         ".w{max-width:560px;margin:0 auto}.c{background:#121a2d;border:1px solid #263452;border-radius:14px;padding:14px;margin-bottom:12px}"
+         "h1{font-size:20px;margin:0 0 8px}h2{font-size:15px;margin:0 0 10px;color:#7dd3fc}"
+         ".m{font-size:13px;color:#9bb0d3}.v{font-size:22px;font-weight:700;color:#fff}"
+         ".g{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:8px}"
+         ".b{background:#0c1324;border:1px solid #22304c;border-radius:10px;padding:10px;text-align:center}"
+         "label{display:block;font-size:13px;color:#b7c7e2;margin:9px 0 4px}"
+         "input,select{width:100%;box-sizing:border-box;padding:9px 10px;border-radius:9px;border:1px solid #2d3e62;background:#0a101f;color:#fff;font-size:15px}"
+         ".r{display:grid;grid-template-columns:1fr 1fr;gap:8px}"
+         "button,.btn{display:inline-block;width:100%;box-sizing:border-box;margin-top:10px;padding:11px;border:0;border-radius:10px;background:#0ea5e9;color:#04111d;font-weight:700;font-size:15px;cursor:pointer;text-align:center;text-decoration:none}"
+         ".btn2{background:#1e293b;color:#e2e8f0;border:1px solid #334155}"
+         ".ok{color:#34d399}.warn{color:#fbbf24}"
+         "</style></head><body><div class='w'>");
+
+  h += F("<div class='c'><h1>🌡 SKYCAST Sensor</h1><div class='m'>ID датчика: <b>");
+  h += htmlEsc(cfg.sensorId);
+  h += F("</b> · Режим: <b>");
+  h += apMode ? F("Точка доступа (настройка)") : (cfg.sleepMode ? F("Батарея (Deep Sleep)") : F("USB (онлайн)"));
+  h += F("</b></div><div class='m'>Датчики: <b>");
+  h += lastRead.detected.length() ? htmlEsc(lastRead.detected) : String(F("не найдены (проверьте провода)"));
+  h += F("</b></div><div class='g'>");
+  if (lastRead.hasT) { h += F("<div class='b'><div class='m'>Температура</div><div class='v'>"); h += String(lastRead.t, 1); h += F("°C</div></div>"); }
+  if (lastRead.hasH) { h += F("<div class='b'><div class='m'>Влажность</div><div class='v'>"); h += String(lastRead.h, 0); h += F("%</div></div>"); }
+  if (lastRead.hasP) { h += F("<div class='b'><div class='m'>Давление</div><div class='v'>"); h += String(lroundf(lastRead.pHpa * 0.750062f)); h += F(" мм</div></div>"); }
+  if (isfinite(lastBattV)) { h += F("<div class='b'><div class='m'>Батарея</div><div class='v'>"); h += String(lastBattV, 2); h += F(" В</div></div>"); }
+  h += F("</div><div class='m' style='margin-top:10px'>Найденные станции (без IP): <b>");
+  if (targetCount == 0) {
+    h += F("<span class='warn'>поиск по UDP 42175 / mDNS…</span>");
+  } else {
+    h += F("<span class='ok'>");
+    for (int i = 0; i < targetCount; ++i) {
+      if (i) h += F(", ");
+      h += targetIps[i].toString();
+    }
+    h += F("</span>");
+  }
+  h += F("</b></div><div class='m'>Последняя отправка: ");
+  h += htmlEsc(lastSendInfo);
+  h += F("</div>");
+  if (!apMode) h += F("<a class='btn btn2' href='/send'>📡 Измерить и отправить сейчас</a>");
+  h += F("</div>");
+
+  h += F("<form class='c' method='POST' action='/save'><h2>⚙ Настройки</h2>");
+  h += F("<label>Имя сети Wi-Fi (SSID)</label><input name='ssid' value='"); h += htmlEsc(cfg.ssid); h += F("' required>");
+  h += F("<label>Пароль Wi-Fi</label><input name='pass' type='password' placeholder='оставьте пустым, чтобы не менять'>");
+  h += F("<label>ID датчика (латиница, цифры, - _)</label><input name='id' maxlength='16' value='"); h += htmlEsc(cfg.sensorId); h += F("' required>");
+  h += F("<div class='r'><div><label>Ключ станции (если задан)</label><input name='key' maxlength='23' value='"); h += htmlEsc(cfg.secretKey); h += F("'></div>");
+  h += F("<div><label>mDNS 1 (без .local)</label><input name='h1' maxlength='32' value='"); h += htmlEsc(cfg.host1); h += F("'></div></div>");
+  h += F("<label>mDNS 2 (резерв/вторая станция, напр. hub75-clock)</label><input name='h2' maxlength='32' value='"); h += htmlEsc(cfg.host2); h += F("'>");
+
+  h += F("<label>Режим питания</label><select name='sm'>");
+  h += F("<option value='0'"); if (!cfg.sleepMode) h += F(" selected"); h += F(">От USB (всегда онлайн + веб-интерфейс)</option>");
+  h += F("<option value='1'"); if (cfg.sleepMode) h += F(" selected"); h += F(">От батарейки (Deep Sleep)</option></select>");
+
+  h += F("<div class='r'><div><label>Интервал USB (сек)</label><input name='iv' type='number' min='10' max='3600' value='"); h += String(cfg.intervalSec); h += F("'></div>");
+  h += F("<div><label>Сон на батарее (мин)</label><input name='sl' type='number' min='1' max='60' value='"); h += String(cfg.sleepMin); h += F("'></div></div>");
+
+  h += F("<div class='r'><div><label>DHT</label><select name='dht'>");
+  const char *dhtNames[] = {"Выкл", "Авто (DHT22)", "DHT22", "DHT11"};
+  for (int i = 0; i < 4; ++i) {
+    h += F("<option value='"); h += String(i); h += F("'");
+    if (cfg.dhtMode == i) h += F(" selected");
+    h += F(">"); h += dhtNames[i]; h += F("</option>");
+  }
+  h += F("</select></div><div><label>Приоритет DS18B20</label><select name='ds'>");
+  h += F("<option value='0'"); if (!cfg.preferDs18) h += F(" selected"); h += F(">I2C главнее</option>");
+  h += F("<option value='1'"); if (cfg.preferDs18) h += F(" selected"); h += F(">DS18B20 главнее</option></select></div></div>");
+
+  h += F("<div class='r'><div><label>Поправка T (°C)</label><input name='ot' type='number' step='0.1' value='"); h += String(cfg.offT, 1); h += F("'></div>");
+  h += F("<div><label>Поправка H (%)</label><input name='oh' type='number' step='0.1' value='"); h += String(cfg.offH, 1); h += F("'></div></div>");
+  h += F("<div class='r'><div><label>Поправка P (гПа)</label><input name='op' type='number' step='0.1' value='"); h += String(cfg.offP, 1); h += F("'></div>");
+  h += F("<div><label>АКБ max В (A0, 0=выкл)</label><input name='bv' type='number' step='0.01' value='"); h += String(cfg.battMaxV, 2); h += F("'></div></div>");
+  h += F("<button type='submit'>💾 Сохранить и перезагрузить</button></form>");
+
+  h += F("<div class='c'><h2>🔄 Обновление прошивки (OTA)</h2>"
+         "<form method='POST' action='/ota' enctype='multipart/form-data'>"
+         "<input type='file' name='fw' accept='.bin' required>"
+         "<button class='btn2' type='submit'>Загрузить firmware.bin</button></form></div>");
+
+  h += F("</div></body></html>");
+  server.send(200, F("text/html; charset=utf-8"), h);
+}
+
+static void setupWeb() {
+  server.on("/", HTTP_GET, []() {
+    refreshMeasurements();
+    sendMainPage();
+  });
+  server.on("/send", HTTP_GET, []() {
+    sendMeasurements();
+    server.sendHeader("Location", "/");
+    server.send(302, "text/plain", "");
+  });
+  server.on("/save", HTTP_POST, []() {
+    if (server.hasArg("ssid")) {
+      String s = server.arg("ssid"); s.trim();
+      if (s.length()) strlcpy(cfg.ssid, s.c_str(), sizeof(cfg.ssid));
+    }
+    if (server.hasArg("pass")) {
+      String p = server.arg("pass");
+      if (p.length()) strlcpy(cfg.pass, p.c_str(), sizeof(cfg.pass));
+    }
+    if (server.hasArg("id")) {
+      String id = cleanId(server.arg("id"));
+      if (id.length()) strlcpy(cfg.sensorId, id.c_str(), sizeof(cfg.sensorId));
+    }
+    if (server.hasArg("key")) {
+      String k = server.arg("key"); k.trim();
+      strlcpy(cfg.secretKey, k.c_str(), sizeof(cfg.secretKey));
+    }
+    if (server.hasArg("h1")) {
+      String x = server.arg("h1"); x.trim();
+      strlcpy(cfg.host1, x.c_str(), sizeof(cfg.host1));
+    }
+    if (server.hasArg("h2")) {
+      String x = server.arg("h2"); x.trim();
+      strlcpy(cfg.host2, x.c_str(), sizeof(cfg.host2));
+    }
+    if (server.hasArg("sm"))  cfg.sleepMode   = (uint8_t)(server.arg("sm").toInt() ? 1 : 0);
+    if (server.hasArg("iv"))  cfg.intervalSec = (uint16_t)constrain(server.arg("iv").toInt(), 10, 3600);
+    if (server.hasArg("sl"))  cfg.sleepMin    = (uint16_t)constrain(server.arg("sl").toInt(), 1, 60);
+    if (server.hasArg("dht")) cfg.dhtMode     = (uint8_t)constrain(server.arg("dht").toInt(), 0, 3);
+    if (server.hasArg("ds"))  cfg.preferDs18  = (uint8_t)(server.arg("ds").toInt() ? 1 : 0);
+    if (server.hasArg("ot"))  cfg.offT        = server.arg("ot").toFloat();
+    if (server.hasArg("oh"))  cfg.offH        = server.arg("oh").toFloat();
+    if (server.hasArg("op"))  cfg.offP        = server.arg("op").toFloat();
+    if (server.hasArg("bv"))  cfg.battMaxV    = max(0.0f, server.arg("bv").toFloat());
+
+    saveConfig();
+    server.send(200, F("text/html; charset=utf-8"),
+                F("<!doctype html><meta charset='utf-8'><body style='background:#090d18;color:#fff;font-family:sans-serif;padding:24px'><h2>✓ Сохранено</h2><p>Датчик перезагружается…</p></body>"));
+    delay(800);
+    ESP.restart();
+  });
+
+  server.on("/ota", HTTP_POST,
+    []() {
+      bool ok = !Update.hasError();
+      server.send(ok ? 200 : 500, F("text/plain; charset=utf-8"),
+                  ok ? F("OK — перезагрузка...") : F("Ошибка OTA"));
+      if (ok) { delay(700); ESP.restart(); }
+    },
+    []() {
+      HTTPUpload &up = server.upload();
+      if (up.status == UPLOAD_FILE_START) {
+#if defined(ESP8266)
+        uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+        Update.begin(maxSketchSpace);
+#else
+        Update.begin(UPDATE_SIZE_UNKNOWN);
+#endif
+      } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (Update.isRunning()) Update.write(up.buf, up.currentSize);
+      } else if (up.status == UPLOAD_FILE_END) {
+        Update.end(true);
+      }
+    });
+
+  server.onNotFound([]() {
+    if (apMode) {
+      server.sendHeader("Location", "http://192.168.4.1/", true);
+      server.send(302, "text/plain", "");
+    } else {
+      server.send(404, "text/plain", "Not found");
+    }
+  });
+  server.begin();
+}
+
+static void startApPortal() {
   apMode = true;
+  char buf[32];
+  snprintf(buf, sizeof(buf), "SkyCast-Sensor-%04X", (unsigned)chipShortId());
+  apSsid = buf;
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID);
-  delay(200);
+  WiFi.softAP(apSsid.c_str());
+  delay(150);
   dns.start(53, "*", WiFi.softAPIP());
-  web.on("/", handleRoot);
-  web.on("/save", handleSave);
-  web.onNotFound([]() { web.send(200, "text/html; charset=utf-8", htmlPage()); });
-  web.begin();
-  Serial.print("AP: ");
-  Serial.println(WiFi.softAPIP());
+  setupWeb();
+  Serial.printf("AP портал: %s -> http://%s\n", apSsid.c_str(), WiFi.softAPIP().toString().c_str());
+  blinkLed(3, 80);
 }
 
-// ---------------- основной цикл ----------------
+static bool connectSta(uint32_t timeoutMs) {
+  if (!strlen(cfg.ssid)) return false;
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(cfg.ssid, cfg.pass);
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
+    delay(150);
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+static void goDeepSleep(uint32_t minutes) {
+  uint64_t us = (uint64_t)minutes * 60ULL * 1000000ULL;
+  Serial.printf("Deep Sleep на %lu мин...\n", (unsigned long)minutes);
+  Serial.flush();
+#if defined(ESP8266)
+  ESP.deepSleep(us);
+#else
+  esp_sleep_enable_timer_wakeup(us);
+  esp_deep_sleep_start();
+#endif
+}
+
 void setup() {
   Serial.begin(115200);
-  delay(200);
-  pinMode(STATUS_LED, OUTPUT);
-  digitalWrite(STATUS_LED, LOW);
+  delay(80);
+  Serial.println(F("\n=== SKYCAST Universal Sensor ==="));
+
+  pinMode(PIN_CONFIG_BTN, INPUT_PULLUP);
+  forceWebMode = (digitalRead(PIN_CONFIG_BTN) == LOW);
 
   loadConfig();
-  initSensors();
+  loadRtcTargets();
+  Sensors::begin();
+  refreshMeasurements();
 
-  Serial.printf("Wi-Fi: %s | SKYCAST: %s:%u | id: %s/%s\n",
-                cfgSsid.c_str(), cfgServer.c_str(), cfgPort, cfgId.c_str(), defaultSubName().c_str());
-
-  if (cfgSsid.length() == 0) { startAP(); return; }
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
-  uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
-    digitalWrite(STATUS_LED, !digitalRead(STATUS_LED));
-    delay(250);
-  }
-  digitalWrite(STATUS_LED, LOW);
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Не удалось подключиться — режим настройки");
-    startAP();
+  if (forceWebMode || !strlen(cfg.ssid)) {
+    startApPortal();
     return;
   }
 
-  Serial.print("IP: ");
-  Serial.println(WiFi.localIP());
-  web.on("/", handleRoot);
-  web.on("/save", handleSave);
-  web.begin();
+  if (!connectSta(15000)) {
+    if (cfg.sleepMode) {
+      goDeepSleep(cfg.sleepMin);
+      return;
+    }
+    startApPortal();
+    return;
+  }
 
-  sendValues();
-  lastSend = millis();
+  Serial.printf("Wi-Fi OK: %s (id=%s)\n", WiFi.localIP().toString().c_str(), cfg.sensorId);
+  udp.begin(DISCOVER_PORT);
+  MDNS.begin(cfg.sensorId);
+
+  if (cfg.sleepMode) {
+    if (targetCount == 0) {
+      sendUdpProbe();
+      uint32_t t0 = millis();
+      while (millis() - t0 < 3500) {
+        pollUdpDiscover();
+        delay(20);
+      }
+      if (targetCount == 0) resolveMdnsTargets();
+    }
+    sendMeasurements();
+    goDeepSleep(cfg.sleepMin);
+    return;
+  }
+
+  // Режим USB: всегда онлайн + веб + OTA
+  setupWeb();
+  sendUdpProbe();
+  uint32_t t0 = millis();
+  while (millis() - t0 < 2000) {
+    pollUdpDiscover();
+    delay(20);
+  }
+  sendMeasurements();
 }
 
 void loop() {
   if (apMode) {
     dns.processNextRequest();
-    web.handleClient();
+    server.handleClient();
     return;
   }
-  web.handleClient();
 
-  if (millis() - lastSend >= cfgInterval * 1000UL) {
-    lastSend = millis();
-    sendValues();
-    digitalWrite(STATUS_LED, HIGH);
-    delay(30);
-    digitalWrite(STATUS_LED, LOW);
+  server.handleClient();
+#if defined(ESP8266)
+  MDNS.update();
+#endif
+  pollUdpDiscover();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    uint32_t iv = (uint32_t)cfg.intervalSec * 1000UL;
+    if (lastSendMs == 0 || (uint32_t)(millis() - lastSendMs) >= iv) {
+      sendMeasurements();
+    }
   }
+  delay(10);
 }

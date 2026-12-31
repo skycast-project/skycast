@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "ui_fonts.h"
 #include "config.h"
 #include "settings.h"
 #include "icons.h"
@@ -25,22 +26,10 @@ static const uint16_t C_ERR   = RGB16(255, 72, 72);
 static const uint16_t C_MQTT  = RGB16(255, 40, 30);    // красная точка "температура принята по MQTT"
 
 // ---------- шрифты ----------
-// lgfxJapanGothic содержит кириллицу; DejaVu - только цифры/латиница (для температур)
-#define F_J16 (&lgfx::fonts::lgfxJapanGothic_16)
-#define F_J20 (&lgfx::fonts::lgfxJapanGothic_20)
-#define F_J24 (&lgfx::fonts::lgfxJapanGothic_24)
-#define F_J28 (&lgfx::fonts::lgfxJapanGothic_28)
-#define F_J32 (&lgfx::fonts::lgfxJapanGothic_32)
 #define F_D24 (&lgfx::fonts::DejaVu24)
 #define F_D40 (&lgfx::fonts::DejaVu40)
 #define F_D56 (&lgfx::fonts::DejaVu56)
 #define F_D72 (&lgfx::fonts::DejaVu72)
-
-// Жирнее: у шрифтов Japanese Gothic нет жирного начертания, поэтому строка рисуется второй раз со сдвигом на 1 px
-// (прозрачным фоном). 0 - обычная толщина. Крупные цифры DejaVu не трогаем: они и так плотные.
-#ifndef UI_TEXT_BOLD
-#define UI_TEXT_BOLD 1
-#endif
 
 using lgfx::textdatum_t;
 
@@ -65,38 +54,11 @@ static const char* WIND_DIR[] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З",
 
 // ---------- вспомогательное ----------
 
-// Вывод строки с уже выставленными шрифтом, цветом (с фоном) и выравниванием. Первый проход стирает фон,
-// второй (на 1 px правее, прозрачный) утолщает буквы.
-static void drawStr(const char* s, int x, int y, uint16_t col, const lgfx::IFont* f) {
-  gfx.drawString(s, x, y);
-#if UI_TEXT_BOLD
-  if (f != F_D24 && f != F_D40 && f != F_D56 && f != F_D72) {
-    gfx.setTextColor(col);              // один цвет без фона = прозрачный текст
-    gfx.drawString(s, x + 1, y);
-    gfx.setTextColor(col, C_BG);
-  }
-#endif
-}
-
-// Текст нужным шрифтом: берём самый крупный из списка, что влезает в maxW
-static void fitText(const char* s, int x, int y, int maxW, uint16_t col, textdatum_t datum,
-                    const lgfx::IFont* const* fonts, int nFonts) {
-  const lgfx::IFont* use = fonts[nFonts - 1];
-  for (int i = 0; i < nFonts; i++) {
-    gfx.setFont(fonts[i]);
-    if (gfx.textWidth(s) <= maxW) { use = fonts[i]; break; }
-  }
-  gfx.setFont(use);
-  gfx.setTextColor(col, C_BG);
-  gfx.setTextDatum(datum);
-  drawStr(s, x, y, col, use);
-}
-
 static void text(const char* s, int x, int y, const lgfx::IFont* f, uint16_t col, textdatum_t datum) {
   gfx.setFont(f);
   gfx.setTextColor(col, C_BG);
   gfx.setTextDatum(datum);
-  drawStr(s, x, y, col, f);
+  gfx.drawString(s, x, y);
 }
 
 // Первая русская буква - заглавная (UTF-8)
@@ -400,25 +362,36 @@ static char g_animCode[4] = "01d";
 static char g_fc0[4] = "";      // иконка первого дня прогноза
 static char g_fc[5][4];          // коды иконок всех дней полосы
 static int  g_fcN = 0;
+static int  s_iconLastFrame = -1;
+static char s_iconLastCode[4] = "";
+static int  s_fcLastFrame[5] = {-1, -1, -1, -1, -1};
+static char s_fcLastCode[5][4] = {};
+static int  s_fcStepIdx = 0;
 
-// Анимация иконки «Сегодня» в полосе прогноза (первая ячейка)
+// Поочерёдная анимация иконок полосы прогноза (по 1 иконке за шаг, diff-вывод без мерцания)
 void uiTickForecastAnim() {
-  if (g_iconStyle != 0) return;   // анимация только для пастельного стиля
+  if (g_iconStyle != 0 || g_fcN <= 0) return;   // анимация только для пастельного стиля
   static uint32_t lastMs = 0;
-  static char lastCode[5][4] = {};
   const uint32_t now = millis();
-  if (now - lastMs < 400) return;          // медленнее: 5 иконок сразу
+  if (now - lastMs < 120UL) return;
   lastMs = now;
-  for (int i = 0; i < g_fcN && i < 5; i++) {
-    if (!g_fc[i][0]) continue;
-    const char* nm = uiAnimNameFor(g_fc[i]);
-    if (uiAnimFrames(nm) <= 0) continue;
-    if (strcmp(lastCode[i], g_fc[i]) != 0) {
-      strlcpy(lastCode[i], g_fc[i], sizeof(lastCode[i]));
-      gfx.fillRect(24 + i * 150, 288, 150, 68, C_BG);
-    }
-    uiAnimDraw(nm, 24 + i * 150 + 20, 290, 110, 64);
+  const int nDays = (g_fcN < 5) ? g_fcN : 5;
+  if (s_fcStepIdx >= nDays) s_fcStepIdx = 0;
+  const int i = s_fcStepIdx;
+  s_fcStepIdx = (s_fcStepIdx + 1) % nDays;
+  if (!g_fc[i][0]) return;
+  const char* nm = uiAnimNameFor(g_fc[i]);
+  const int nf = uiAnimFrames(nm);
+  if (nf <= 0) return;
+  const bool codeChanged = (strcmp(s_fcLastCode[i], g_fc[i]) != 0);
+  const int f = (int)((now / 600UL) % (uint32_t)nf);
+  if (!codeChanged && f == s_fcLastFrame[i]) return;
+  if (codeChanged) {
+    strlcpy(s_fcLastCode[i], g_fc[i], sizeof(s_fcLastCode[i]));
+    gfx.fillRect(24 + i * 150, 288, 150, 68, C_BG);
   }
+  s_fcLastFrame[i] = f;
+  uiAnimDrawFrame(nm, f, 24 + i * 150 + 20, 290, 110, 64);
 }
 
 const char* uiAnimNameFor(const char* code) {
@@ -445,23 +418,21 @@ const char* uiAnimNameFor(const char* code) {
 void uiTickIconAnim() {
   if (g_iconStyle != 0) return;   // анимация только для пастельного стиля
   static uint32_t lastMs = 0;
-  static int lastFrame = -1;
-  static char lastCode[4] = "";
   const uint32_t now = millis();
-  if (now - lastMs < 160) return;
+  if (now - lastMs < 200UL) return;
   lastMs = now;
   const char* nm = uiAnimNameFor(g_animCode);
   const int n = uiAnimFrames(nm);
   if (n <= 0) return;                       // набора нет - остаётся встроенная иконка
-  if (strcmp(lastCode, g_animCode) != 0) {   // сменился тип погоды - чистим один раз
-    strlcpy(lastCode, g_animCode, sizeof(lastCode));
+  const bool codeChanged = (strcmp(s_iconLastCode, g_animCode) != 0);
+  const int f = (int)((now / 200UL) % (uint32_t)n);
+  if (!codeChanged && f == s_iconLastFrame) return;
+  if (codeChanged) {                        // сменился тип погоды - чистим один раз
+    strlcpy(s_iconLastCode, g_animCode, sizeof(s_iconLastCode));
     gfx.fillRect(24, 100, 240, 144, C_BG);
-    lastFrame = -1;
   }
-  const int f = (int)((now / 160) % (uint32_t)n);
-  if (f == lastFrame) return;
-  lastFrame = f;
-  uiAnimDraw(nm, 80, 126, 128, 92);   // кадры уже нужного размера - без масштабирования
+  s_iconLastFrame = f;
+  uiAnimDrawFrame(nm, f, 80, 126, 128, 92); // diff-вывод без нагрузки на PSRAM
 }
 
 bool uiDrawPhaseIcon(const char* code, int x, int y) {
@@ -647,12 +618,10 @@ static void drawGear(int cx, int cy, uint16_t col) {
 
 static void drawHeaderLeft(const tm& t) {
   gfx.fillRect(0, 0, CLK_X - 4, Y_DIV1 - 2, C_BG);
-  text(g_set.city, 24, 8, F_J32, C_TEXT, textdatum_t::top_left);
+  sfDrawFitOnBg(gfx, g_set.city, 24, 12, 340, C_TEXT, C_BG, SF_TL, SF26, SF20, SF15);
   char buf[64];
   snprintf(buf, sizeof(buf), "%s, %d %s", WD_FULL[t.tm_wday], t.tm_mday, MONTH_GEN[t.tm_mon]);
-  const lgfx::IFont* fs[] = {F_J24, F_J20, F_J16};
-  fitText(buf, 24, 50, 335, C_DIM, textdatum_t::top_left, fs, 3);
-  // радио убрано из проекта - кнопка не рисуется
+  sfDrawFitOnBg(gfx, buf, 24, 52, 335, C_DIM, C_BG, SF_TL, SF15, SF12, SF12);
   drawHomeBlock();
   drawGear(CLK_X - 24, 43, C_DIM);
 }
@@ -660,9 +629,8 @@ static void drawHeaderLeft(const tm& t) {
 // Значок дома + показания «Дома» (слева от шестерёнки)
 static void drawHomeBlock() {
   float t = NAN, h = NAN, pv = NAN;
-  if (!wsensorsPick(wsensorsSrc(0), t, h, pv)) return;   // нет данных - блок не рисуем
+  if (!wsensorsPick(wsensorsSrc(0), t, h, pv)) return;
   const int x = CLK_X - 190, y = 16;
-  // домик
   const uint16_t c = C_DIM;
   gfx.drawLine(x, y + 16, x + 14, y + 4, c);
   gfx.drawLine(x + 14, y + 4, x + 28, y + 16, c);
@@ -671,21 +639,12 @@ static void drawHomeBlock() {
 
   char b[32];
   if (!isnan(t)) {
-    snprintf(b, sizeof(b), "%+.1f", t);
-    gfx.setFont(F_J24);
-    gfx.setTextColor(C_TEXT, C_BG);
-    gfx.setTextDatum(textdatum_t::top_left);
-    gfx.drawString(b, x + 36, y + 2);
-    const int w = gfx.textWidth(b);
-    gfx.drawCircle(x + 36 + w + 8, y + 12, 4, C_ACC);
-    gfx.drawCircle(x + 36 + w + 8, y + 12, 3, C_ACC);
+    snprintf(b, sizeof(b), "%+.1f°", (double)t);
+    sfDrawOnBg(gfx, SF20, b, x + 36, y + 2, C_TEXT, C_BG, SF_TL);
   }
   if (!isnan(h)) {
     snprintf(b, sizeof(b), "%d%%", (int)lroundf(h));
-    gfx.setFont(F_J20);
-    gfx.setTextColor(C_DIM, C_BG);
-    gfx.setTextDatum(textdatum_t::top_left);
-    gfx.drawString(b, x + 36, y + 30);
+    sfDrawOnBg(gfx, SF15, b, x + 36, y + 30, C_DIM, C_BG, SF_TL);
   }
 }
 
@@ -695,7 +654,14 @@ static void drawClock(const tm* t, bool colonOn) {
   (void)colonOn;
   gfx.fillRect(CLK_X, CLK_Y, CLK_W, CLK_H, C_BG);
   if (!t) return;
-  uiClockDrawTime(CLK_X + 12, CLK_Y + 6, 64, t->tm_hour, t->tm_min, C_TEXT, -1);
+  int h = 66;
+  int w = uiClockMeasureTime(h, t->tm_hour, t->tm_min);
+  if (w > CLK_W - 6) {
+    h = h * (CLK_W - 6) / w;
+    w = uiClockMeasureTime(h, t->tm_hour, t->tm_min);
+  }
+  uiClockDrawTimeTo(gfx, CLK_X + CLK_W - 4 - w, CLK_Y + (CLK_H - h) / 2, h,
+                    t->tm_hour, t->tm_min, C_TEXT, (g_clockFont <= 4), RGB16(26, 32, 44));
 }
 
 // ---------- большая температура: из погоды или с внешнего датчика (MQTT) ----------
@@ -713,12 +679,17 @@ static void drawMqttDot(int x, int y, uint16_t col) {
 
 static void drawBigTemp() {
   float t = extHas ? extTemp : wxTemp;
-  // D56, а не D72: с десятыми ("-21.4") число крупным шрифтом не влезает в BT_W (240 px)
-  int w = drawTemp(BT_X, BT_Y, t, F_D56, t < 0 ? C_COLD : C_TEXT, 9, "C", false, true);
-  if (extHas) {   // число с MQTT-датчика - справа от температуры красная точка
-    int ix = BT_X + w + 8;
-    if (ix > BT_X + BT_W - MQTT_DOT) ix = BT_X + BT_W - MQTT_DOT;   // не выходить за область (правее - колонка подробностей)
-    drawMqttDot(ix, BT_Y + 6, C_MQTT);
+  if (fabsf(t) < 0.05f) t = 0.0f;
+  char tb[20];
+  snprintf(tb, sizeof(tb), (t > 0.05f) ? "+%.1f°" : "%.1f°", (double)t);
+  uint16_t col = t < 0.0f ? C_COLD : C_TEXT;
+  SfFontId fid = (sfTextWidth(SF68, tb) <= BT_W - 36) ? SF68 : SF34;
+  int w = sfDrawOnBg(gfx, fid, tb, BT_X, fid == SF68 ? (BT_Y + 8) : (BT_Y + 20), col, C_BG, SF_TL);
+  int cw = sfDrawOnBg(gfx, SF26, "C", BT_X + w + 2, BT_Y + 18, C_DIM, C_BG, SF_TL);
+  if (extHas) {   // число с датчика - справа от температуры красная/изумрудная точка
+    int ix = BT_X + w + cw + 10;
+    if (ix > BT_X + BT_W - MQTT_DOT) ix = BT_X + BT_W - MQTT_DOT;
+    drawMqttDot(ix, BT_Y + 10, C_MQTT);
   }
 }
 
@@ -777,10 +748,8 @@ void uiSplash(const char* line1, const char* line2) {
     gfx.pushImage(400 - LOGO_SKYCAST_W / 2, 70, LOGO_SKYCAST_W, LOGO_SKYCAST_H, LOGO_SKYCAST);
     gfx.setSwapBytes(oldSwap);
   }
-  const lgfx::IFont* f1[] = {F_J28, F_J24, F_J20, F_J16};
-  const lgfx::IFont* f2[] = {F_J20, F_J16};
-  fitText(line1, 400, 270, 760, C_TEXT, textdatum_t::top_center, f1, 4);
-  if (line2) fitText(line2, 400, 316, 760, C_DIM, textdatum_t::top_center, f2, 2);
+  sfDrawFitOnBg(gfx, line1, 400, 272, 760, C_TEXT, C_BG, SF_TC, SF26, SF20, SF15);
+  if (line2) sfDrawFitOnBg(gfx, line2, 400, 318, 760, C_DIM, C_BG, SF_TC, SF20, SF15, SF12);
 }
 
 void uiShowMain() {
@@ -788,11 +757,15 @@ void uiShowMain() {
   gfx.drawFastHLine(24, Y_DIV1, 752, C_LINE);
   gfx.drawFastHLine(24, Y_DIV2, 752, C_LINE);
   drawFootIp();
-  { tm t; if (getLocalTime(&t, 0)) { drawHeaderLeft(t); drawClock(&t, true); } }  // шапка и часы сразу
+  { tm t; if (localTimeNow(&t)) { drawHeaderLeft(t); drawClock(&t, true); } }  // шапка и часы сразу
   if (extHas) drawBigTemp();   // значения с датчиков показываем и без погоды
   if (extHumHas || extPresHas) drawHumPresRows();
   lastSec = -1;
   lastDay = -1;
+  s_iconLastFrame = -1;
+  s_iconLastCode[0] = 0;
+  for (int i = 0; i < 5; i++) { s_fcLastFrame[i] = -1; s_fcLastCode[i][0] = 0; }
+  s_fcStepIdx = 0;
 }
 
 void uiTickClock(const tm* t) {
@@ -808,12 +781,10 @@ void uiTickClock(const tm* t) {
 }
 
 static void drawRow(int y, const char* label, const char* value) {
-  text(label, 520, y + 6, F_J16, C_DIM, textdatum_t::top_left);
-  text(value, 776, y, F_J24, C_TEXT, textdatum_t::top_right);
+  sfDrawOnBg(gfx, SF15, label, 520, y + 4, C_DIM, C_BG, SF_TL);
+  sfDrawOnBg(gfx, SF20, value, 776, y + 2, C_TEXT, C_BG, SF_TR);
 }
 
-// Влажность и давление: с внешнего датчика (красная точка слева от значения) или из погоды.
-// Рисует только то, что есть; стирание области - на вызывающем.
 static void drawHumPresRows() {
   char v[40];
   for (int k = 0; k < 2; k++) {
@@ -821,56 +792,52 @@ static void drawHumPresRows() {
     if (!ext && !haveWx) continue;
     int y = HP_Y0 + k * HP_ROW;
     if (k == 0) {
-      snprintf(v, sizeof(v), "%d %%", ext ? (int)lroundf(extHum) : wxHum);
+      snprintf(v, sizeof(v), "%d%%", ext ? (int)lroundf(extHum) : wxHum);
     } else {
       snprintf(v, sizeof(v), "%d мм", ext ? (int)lroundf(extPres) : wxPres);
     }
     drawRow(y, k == 0 ? "Влажность" : "Давление", v);
     if (ext) {
-      gfx.setFont(F_J24);
-      gfx.fillCircle(776 - gfx.textWidth(v) - 12, y + 13, 4, C_MQTT);
+      gfx.fillCircle(776 - sfTextWidth(SF20, v) - 12, y + 12, 4, C_MQTT);
     }
   }
 }
 
-// Описание погоды. Короткое ("Ясно", "Пасмурно") - одной строкой крупно. Длинное ("Переменная облачность") - в две
-// строки по пробелу, самым крупным шрифтом, в который обе строки влезают. Возвращает y, с которого можно рисовать
-// следующую строку ("Ощущается"): 218 для одной строки, ниже для двух. descH - высота шрифта описания.
 static int drawDesc(const char* d, int x, int y0, int maxW, uint16_t col, int* descH) {
-  static const lgfx::IFont* one[] = {F_J28, F_J24};
-  for (const lgfx::IFont* f : one) {
-    gfx.setFont(f);
-    if (gfx.textWidth(d) <= maxW) { *descH = gfx.fontHeight(); text(d, x, y0, f, col, textdatum_t::top_left); return 218; }
+  static const SfFontId one[] = {SF26, SF20};
+  for (SfFontId f : one) {
+    if (sfTextWidth(f, d) <= maxW) {
+      *descH = sfLineHeight(f);
+      sfDrawOnBg(gfx, f, d, x, y0, col, C_BG, SF_TL);
+      return 218;
+    }
   }
-  static const lgfx::IFont* two[] = {F_J24, F_J20, F_J16};
+  static const SfFontId two[] = {SF20, SF15, SF12};
   const int n = (int)strlen(d);
-  for (const lgfx::IFont* f : two) {
-    gfx.setFont(f);
+  for (SfFontId f : two) {
     char a[64], b[64];
     int best = -1, bestW = 1 << 30;
-    for (int i = 1; i < n - 1 && n < (int)sizeof(a); i++) {   // пробел - всегда границей символа UTF-8
+    for (int i = 1; i < n - 1 && n < (int)sizeof(a); i++) {
       if (d[i] != ' ') continue;
       memcpy(a, d, i); a[i] = 0;
       strlcpy(b, d + i + 1, sizeof(b));
-      int wa = gfx.textWidth(a), wb = gfx.textWidth(b);
+      int wa = sfTextWidth(f, a), wb = sfTextWidth(f, b);
       int w = wa > wb ? wa : wb;
-      if (w < bestW) { bestW = w; best = i; }            // делим так, чтобы длинная строка была как можно короче
+      if (w < bestW) { bestW = w; best = i; }
     }
     if (best > 0 && bestW <= maxW) {
       memcpy(a, d, best); a[best] = 0;
       strlcpy(b, d + best + 1, sizeof(b));
-      int h = gfx.fontHeight();
+      int h = sfLineHeight(f) + 3;
       *descH = h;
-      text(a, x, y0, f, col, textdatum_t::top_left);
-      text(b, x, y0 + h, f, col, textdatum_t::top_left);
-      int fy = y0 + 2 * h + 1;
+      sfDrawOnBg(gfx, f, a, x, y0, col, C_BG, SF_TL);
+      sfDrawOnBg(gfx, f, b, x, y0 + h, col, C_BG, SF_TL);
+      int fy = y0 + 2 * h + 2;
       return fy < 218 ? 218 : fy;
     }
   }
-  // одно слово или очень длинный текст: одна строка, шрифт подбирается по ширине
-  static const lgfx::IFont* fit[] = {F_J20, F_J16};
-  fitText(d, x, y0, maxW, col, textdatum_t::top_left, fit, 2);
-  *descH = gfx.fontHeight();
+  sfDrawFitOnBg(gfx, d, x, y0, maxW, col, C_BG, SF_TL, SF20, SF15, SF12);
+  *descH = sfLineHeight(SF15);
   return 218;
 }
 
@@ -878,7 +845,14 @@ static void drawCurrent(const CurrentWx& c) {
   // иконка x2 (с заливкой по коду погоды) и большая температура
   strlcpy(g_animCode, c.icon, sizeof(g_animCode));
   gfx.fillRect(24, 100, 240, 144, C_BG);          // область иконки - под анимацию
-  if (g_iconStyle != 0 || uiAnimFrames(uiAnimNameFor(c.icon)) == 0) {   // нет кадров/другой стиль - статичная
+  const char* nm = uiAnimNameFor(c.icon);
+  const int nf = uiAnimFrames(nm);
+  if (g_iconStyle == 0 && nf > 0) {
+    const int f = (int)((millis() / 200UL) % (uint32_t)nf);
+    uiAnimDrawFrame(nm, f, 80, 126, 128, 92);
+    s_iconLastFrame = f;
+    strlcpy(s_iconLastCode, c.icon, sizeof(s_iconLastCode));
+  } else {   // нет кадров/другой стиль - статичная
     if (!uiDrawPhaseIcon(c.icon, 34, 108)) drawIcon2x(iconByCode(c.icon), 34, 108, c.icon);
   }
   drawBigTemp();   // из погоды (wxTemp) или с датчика MQTT, если он включён
@@ -891,25 +865,8 @@ static void drawCurrent(const CurrentWx& c) {
   int feelsY = drawDesc(d, 268, 182, 236, C_ACC, &descH);   // одна строка или две; возвращает, где начинается "Ощущается"
 
   char fl[48];
-  snprintf(fl, sizeof(fl), "Ощущается %.1f", c.feels);
-  const lgfx::IFont* ff[] = {F_J24, F_J20, F_J16};
-  gfx.setFont(F_J16);
-  // ширину определяет подобранный шрифт; кольцо градуса дорисуем следом
-  const lgfx::IFont* use = ff[2];
-  for (int i = 0; i < 3; i++) {   // шрифт: влезает по ширине и по высоте (ниже - разделитель Y_DIV2)
-    gfx.setFont(ff[i]);
-    int fhh = gfx.fontHeight();
-    // влезает по ширине и до разделителя, и не крупнее описания (но не мельче J20, чтобы читалось)
-    if (gfx.textWidth(fl) + 14 <= 236 && feelsY + fhh <= Y_DIV2 - 1 && fhh <= (descH > 20 ? descH : 20)) { use = ff[i]; break; }
-  }
-  gfx.setFont(use);
-  gfx.setTextColor(C_DIM, C_BG);
-  gfx.setTextDatum(textdatum_t::top_left);
-  drawStr(fl, 268, feelsY, C_DIM, use);
-  int fw = gfx.textWidth(fl);
-  int fh = gfx.fontHeight();
-  gfx.fillCircle(268 + fw + 6, feelsY + fh / 5, 3, C_DIM);
-  gfx.fillCircle(268 + fw + 6, feelsY + fh / 5, 1, C_BG);
+  snprintf(fl, sizeof(fl), "Ощущается %.1f°", (double)c.feels);
+  sfDrawFitOnBg(gfx, fl, 268, feelsY, 236, C_DIM, C_BG, SF_TL, SF20, SF15, SF12);
 
   // правая колонка: подробности
   drawHumPresRows();   // влажность и давление: из погоды (wxHum, wxPres) или с датчика
@@ -940,18 +897,55 @@ static void drawForecast(const Weather& w) {
 
     char lb[24];
     dayLabel(d.ts, lb, sizeof(lb));
-    const lgfx::IFont* fl[] = {F_J24, F_J20, F_J16};
-    fitText(lb, cx, 258, colW - 8, C_DIM, textdatum_t::top_center, fl, 3);
+    sfDrawFitOnBg(gfx, lb, cx, 258, colW - 8, i == 0 ? C_ACC : C_DIM, C_BG, SF_TC, SF20, SF15, SF12);
 
     const tImage* ic = iconByCode(d.icon);
     if (i < 5) { strlcpy(g_fc[i], d.icon, sizeof(g_fc[i])); g_fcN = i + 1; }
-    if (g_iconStyle != 0 || uiAnimFrames(uiAnimNameFor(d.icon)) == 0)
+    const char* fnm = uiAnimNameFor(d.icon);
+    const int fnf = uiAnimFrames(fnm);
+    if (g_iconStyle == 0 && fnf > 0) {
+      const int f = (int)((millis() / 600UL) % (uint32_t)fnf);
+      uiAnimDrawFrame(fnm, f, 24 + i * 150 + 20, 290, 110, 64);
+      s_fcLastFrame[i] = f;
+      strlcpy(s_fcLastCode[i], d.icon, sizeof(s_fcLastCode[i]));
+    } else {
       drawIcon1x(ic, cx - ic->width / 2, 290, d.icon);
+      s_fcLastFrame[i] = -1;
+    }
 
-    drawTempCenter(cx, 362, d.tmax, F_D40, d.tmax < 0 ? C_COLD : C_TEXT, 5);
-    drawTempCenter(cx, 410, d.tmin, F_D24, C_DIM, 3);
+    // Дневная температура — крупно гладким SF34
+    char tMaxB[12], tMinB[12];
+    int imax = (int)lroundf(d.tmax);
+    int imin = (int)lroundf(d.tmin);
+    snprintf(tMaxB, sizeof(tMaxB), imax > 0 ? "+%d°" : "%d°", imax);
+    snprintf(tMinB, sizeof(tMinB), imin > 0 ? "+%d°" : "%d°", imin);
+    sfDrawOnBg(gfx, SF34, tMaxB, cx, 362, imax < 0 ? C_COLD : C_TEXT, C_BG, SF_TC);
 
-    if (i > 0) gfx.drawFastVLine(x0 - 1, 262, 180, C_LINE);
+    // Ночная температура (крупный SF26) + вероятность осадков (SF15)
+    if (d.pop > 0) {
+      char popB[10];
+      snprintf(popB, sizeof(popB), "%d%%", d.pop);
+      SfFontId fMin = SF26;
+      int mw = sfTextWidth(fMin, tMinB);
+      int pw = sfTextWidth(SF15, popB);
+      int gap = 8, dropW = 12;
+      if (mw + gap + dropW + pw > colW - 8) {
+        fMin = SF20;
+        mw = sfTextWidth(fMin, tMinB);
+        gap = 6;
+      }
+      int sx = cx - (mw + gap + dropW + pw) / 2;
+      const uint16_t cPop = RGB16(56, 189, 248);
+      sfDrawOnBg(gfx, fMin, tMinB, sx, 421, C_DIM, C_BG, SF_ML);
+      int dx = sx + mw + gap + 4;
+      gfx.fillTriangle(dx, 414, dx - 4, 422, dx + 4, 422, cPop);
+      gfx.fillCircle(dx, 423, 4, cPop);
+      sfDrawOnBg(gfx, SF15, popB, sx + mw + gap + dropW, 421, cPop, C_BG, SF_ML);
+    } else {
+      sfDrawOnBg(gfx, SF26, tMinB, cx, 421, C_DIM, C_BG, SF_MC);
+    }
+
+    if (i > 0) gfx.drawFastVLine(x0 - 1, 260, 182, C_LINE);
   }
 }
 
@@ -977,16 +971,18 @@ void uiDrawWeather(const Weather& w) {
     localtime_r(&w.cur.sunset, &b);
     char s[64];
     snprintf(s, sizeof(s), "Восход %02d:%02d   Закат %02d:%02d", a.tm_hour, a.tm_min, b.tm_hour, b.tm_min);
-    text(s, 776, Y_FOOT + 4, F_J16, C_DIM, textdatum_t::top_right);
+    sfDrawOnBg(gfx, SF15, s, 776, Y_FOOT + 4, C_DIM, C_BG, SF_TR);
   }
 }
 
 
 static char footIp[24] = "";
+static char timerBadge[28] = "";
 
 static void drawFootIp() {
   gfx.fillRect(300, Y_FOOT, 170, 480 - Y_FOOT, C_BG);
-  if (footIp[0]) text(footIp, 310, Y_FOOT + 4, F_J16, C_DIM, textdatum_t::top_left);
+  if (timerBadge[0]) sfDrawOnBg(gfx, SF15, timerBadge, 310, Y_FOOT + 4, C_ACC, C_BG, SF_TL);
+  else if (footIp[0]) sfDrawOnBg(gfx, SF15, footIp, 310, Y_FOOT + 4, C_DIM, C_BG, SF_TL);
 }
 
 void uiSetIp(const char* ip) {
@@ -994,35 +990,114 @@ void uiSetIp(const char* ip) {
   drawFootIp();
 }
 
-void uiFooter(const char* left, bool error) {
-  gfx.fillRect(0, Y_FOOT, 300, 480 - Y_FOOT, C_BG);
-  text(left, 24, Y_FOOT + 4, F_J16, error ? C_ERR : C_DIM, textdatum_t::top_left);
+void uiSetTimerBadge(const char* badge) {
+  const char* nb = badge ? badge : "";
+  if (strcmp(timerBadge, nb) == 0) return;
+  strlcpy(timerBadge, nb, sizeof(timerBadge));
+  drawFootIp();
 }
 
-// Экран сработавшего будильника: время крупно, касание выключает
+void uiFooter(const char* left, bool error) {
+  gfx.fillRect(0, Y_FOOT, 300, 480 - Y_FOOT, C_BG);
+  sfDrawOnBg(gfx, SF15, left, 24, Y_FOOT + 4, error ? C_ERR : C_DIM, C_BG, SF_TL);
+}
+
+// Экран сработавшего будильника: время крупно + кнопки «Отложить 5 мин», «Отложить 10 мин», «Выключить»
 void uiAlarmShow(int hour, int minute) {
   gfx.fillScreen(C_BG);
-  text("Будильник", 400, 60, F_J32, C_ACC, textdatum_t::top_center);
+  sfDrawOnBg(gfx, SF34, "БУДИЛЬНИК", 400, 46, C_ACC, C_BG, SF_TC);
   char tb[8];
   snprintf(tb, sizeof(tb), "%02d:%02d", hour, minute);
-  text(tb, 400, 140, F_D72, C_TEXT, textdatum_t::top_center);
-  const lgfx::IFont* fh[] = {F_J28, F_J24, F_J20, F_J16};
-  fitText("Коснитесь экрана, чтобы выключить", 400, 300, 720, C_DIM, textdatum_t::top_center, fh, 4);
+  text(tb, 400, 128, F_D72, C_TEXT, textdatum_t::top_center);
+
+  // Три крупные сенсорные кнопки внизу (y = 290..396)
+  const uint16_t cSnooze = RGB16(30, 52, 82);
+  const uint16_t cStop   = RGB16(180, 44, 44);
+
+  gfx.fillRoundRect(40, 290, 224, 106, 16, cSnooze);
+  gfx.drawRoundRect(40, 290, 224, 106, 16, C_COLD);
+  sfDrawOnBg(gfx, SF20, "Отложить", 152, 326, C_TEXT, cSnooze, SF_MC);
+  sfDrawOnBg(gfx, SF26, "5 мин", 152, 362, C_TEXT, cSnooze, SF_MC);
+
+  gfx.fillRoundRect(288, 290, 224, 106, 16, cSnooze);
+  gfx.drawRoundRect(288, 290, 224, 106, 16, C_COLD);
+  sfDrawOnBg(gfx, SF20, "Отложить", 400, 326, C_TEXT, cSnooze, SF_MC);
+  sfDrawOnBg(gfx, SF26, "10 мин", 400, 362, C_TEXT, cSnooze, SF_MC);
+
+  gfx.fillRoundRect(536, 290, 224, 106, 16, cStop);
+  gfx.drawRoundRect(536, 290, 224, 106, 16, C_ACC);
+  sfDrawOnBg(gfx, SF26, "ВЫКЛ", 648, 343, C_TEXT, cStop, SF_MC);
 }
-// Баннер поверх текущего экрана: тёмная плашка с рамкой внизу по центру
+
+int uiAlarmTouch(int x, int y) {
+  if (y >= 270 && y <= 430) {
+    if (x >= 20 && x < 276)  return 5;
+    if (x >= 276 && x < 524) return 10;
+    if (x >= 524 && x <= 780) return 0;
+  }
+  return 0;
+}
+
+// Полноэкранное уведомление / тревога (HA alert, таймер, Telegram /say)
+void uiAlertOverlay(const char* title, const char* body, bool urgent) {
+  const uint16_t bg     = urgent ? RGB16(58, 12, 16) : RGB16(14, 24, 42);
+  const uint16_t border = urgent ? C_ERR : C_ACC;
+  const uint16_t btnCol = urgent ? RGB16(190, 46, 46) : RGB16(36, 98, 168);
+
+  gfx.fillScreen(C_BG);
+  gfx.fillRoundRect(36, 36, 728, 408, 20, bg);
+  gfx.drawRoundRect(36, 36, 728, 408, 20, border);
+  gfx.drawRoundRect(37, 37, 726, 406, 19, border);
+
+  const char* ttl = (title && title[0]) ? title : (urgent ? "ТРЕВОГА" : "СООБЩЕНИЕ");
+  sfDrawFitOnBg(gfx, ttl, 400, 62, 680, border, bg, SF_TC, SF34, SF26, SF20);
+  gfx.drawFastHLine(72, 112, 656, border);
+
+  String msg = body ? String(body) : String("");
+  msg.trim();
+  int y = 148;
+  int lines = 0;
+  while (msg.length() > 0 && lines < 3) {
+    if (sfTextWidth(SF26, msg.c_str()) <= 660) {
+      sfDrawOnBg(gfx, SF26, msg.c_str(), 400, y, C_TEXT, bg, SF_TC);
+      break;
+    }
+    int cut = -1;
+    for (int i = (int)msg.length() - 1; i > 0; i--) {
+      if (msg[i] == ' ') {
+        if (sfTextWidth(SF26, msg.substring(0, i).c_str()) <= 660) { cut = i; break; }
+      }
+    }
+    if (cut < 0) {
+      int i = (int)msg.length() - 1;
+      while (i > 1) {
+        while (i > 1 && (((uint8_t)msg[i]) & 0xC0) == 0x80) i--;
+        if (sfTextWidth(SF26, msg.substring(0, i).c_str()) <= 660) { cut = i; break; }
+        i--;
+      }
+      if (cut < 1) cut = 1;
+    }
+    sfDrawOnBg(gfx, SF26, msg.substring(0, cut).c_str(), 400, y, C_TEXT, bg, SF_TC);
+    msg = msg.substring(cut);
+    msg.trim();
+    y += 42;
+    lines++;
+  }
+
+  gfx.fillRoundRect(240, 336, 320, 76, 16, btnCol);
+  gfx.drawRoundRect(240, 336, 320, 76, 16, C_TEXT);
+  sfDrawOnBg(gfx, SF26, "OK — Закрыть", 400, 374, C_TEXT, btnCol, SF_MC);
+}
+
+bool uiAlertTouch(int x, int y) {
+  (void)x; (void)y;
+  return true;
+}
+
 void uiBanner(const char* text) {
   if (!text || !text[0]) return;
-  const int w = 420, h = 54, x = (800 - w) / 2, y = 352;
+  const int w = 440, h = 54, x = (800 - w) / 2, y = 352;
   gfx.fillRoundRect(x, y, w, h, 12, RGB16(18, 24, 34));
   gfx.drawRoundRect(x, y, w, h, 12, C_ACC);
-  const lgfx::IFont* fs[] = {F_J24, F_J20, F_J16};
-  const lgfx::IFont* use = fs[2];
-  for (int i = 0; i < 3; i++) {
-    gfx.setFont(fs[i]);
-    if (gfx.textWidth(text) <= w - 28) { use = fs[i]; break; }
-  }
-  gfx.setFont(use);
-  gfx.setTextColor(C_TEXT, RGB16(18, 24, 34));
-  gfx.setTextDatum(textdatum_t::middle_center);
-  gfx.drawString(text, x + w / 2, y + h / 2);
+  sfDrawFitOnBg(gfx, text, x + w / 2, y + h / 2, w - 28, C_TEXT, RGB16(18, 24, 34), SF_MC, SF20, SF15, SF12);
 }

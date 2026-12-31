@@ -1,373 +1,424 @@
 #include "ui_info.h"
+#include "ui_v3.h"
+#include "ui_style.h"
+#include "ui_fonts.h"
 #include "lgfx_crowpanel.h"
 #include "settings.h"
-#include "icons.h"
-#include "ui.h"
 #include "ui_clock.h"
-#include "ui_anim.h"
+#include "integrations.h"
 #include "wsensors.h"
 #include "sensors.h"
 #include "moon.h"
+#include <WiFi.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
-// Второй экран в духе глянцевой настольной станции: чёрный фон, цветные
-// семисегментные показания, шкала давления, компас ветра, дата и фаза луны.
+// ============================================================================
+// Экран «Сводка» (SKYCAST v4.1 — современный 3-колоночный карточный стиль)
+// Полный рендер в общий PSRAM-спрайт g_v3Spr + gfxPushSpriteDiff (0 мерцания,
+// поддержка 3 глобальных тем оформления и Красного ночного фильтра).
+// ============================================================================
 
-#define RGB16(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+static Weather  wx;
+static bool     hasWx = false;
+static uint32_t s_lastSig = 0xFFFFFFFFUL;
+static uint32_t s_lastCheckMs = 0;
 
-static const uint16_t C_BG   = 0x0000;                 // полностью чёрный фон
-static const uint16_t C_LINE = RGB16(34, 42, 54);
-static const uint16_t C_DIM  = RGB16(132, 146, 164);
-static const uint16_t C_WHITE= RGB16(236, 244, 255);
-static const uint16_t C_BLUE = RGB16(74, 200, 255);
-static const uint16_t C_GREEN= RGB16(124, 246, 116);
-static const uint16_t C_YEL  = RGB16(255, 232, 74);
-static const uint16_t C_OR   = RGB16(255, 140, 40);
+static float    hist[16];
+static int      histN = 0;
 
-#define F_J16 (&lgfx::fonts::lgfxJapanGothic_16)
-#define F_J20 (&lgfx::fonts::lgfxJapanGothic_20)
-#define F_J24 (&lgfx::fonts::lgfxJapanGothic_24)
-#define F_J32 (&lgfx::fonts::lgfxJapanGothic_32)
-#define F_D24 (&lgfx::fonts::DejaVu24)
-#define F_D40 (&lgfx::fonts::DejaVu40)
-#define F_D56 (&lgfx::fonts::DejaVu56)
+static const char* const WD_FULL[]    = {"воскресенье", "понедельник", "вторник", "среда",
+                                         "четверг", "пятница", "суббота"};
+static const char* const MONTH_GEN[]  = {"января", "февраля", "марта", "апреля", "мая", "июня",
+                                         "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+static const char* const WIND_SHORT[] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"};
 
-using lgfx::textdatum_t;
-
-// ---------- геометрия ----------
-static const int COL1 = 8,   COL1_W = 236;     // прогноз и давление
-static const int COL2 = 254, COL2_W = 258;     // часы, дом, улица
-static const int COL3 = 522, COL3_W = 270;     // компас, дата, луна
-static const int COMP_CX = 676, COMP_CY = 244, COMP_R = 64;
-
-static Weather wx;
-static bool    hasWx = false;
-static int     lastMinute = -1;
-
-static float   hist[16];
-static int     histN = 0;
-
-static const char* WD_FULL[] = {"воскресенье", "понедельник", "вторник", "среда",
-                                "четверг", "пятница", "суббота"};
-static const char* MONTH_GEN[] = {"января", "февраля", "марта", "апреля", "мая", "июня",
-                                  "июля", "августа", "сентября", "октября", "ноября", "декабря"};
-static const char* COMPASS[] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"};
-static const char* WIND_SHORT[] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"};
-
-static void txt(const char* s, int x, int y, const lgfx::IFont* f, uint16_t fg, textdatum_t d) {
-  gfx.setFont(f);
-  gfx.setTextColor(fg, C_BG);
-  gfx.setTextDatum(d);
-  gfx.drawString(s, x, y);
+static uint16_t rgb24(uint32_t c) {
+  return ST_RGB16((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
 }
 
-static void label(const char* s, int x, int y, uint16_t col = C_DIM) {
-  txt(s, x, y, F_J16, col, textdatum_t::top_left);
+static void capitalizeRu(char* s) {
+  uint8_t a = (uint8_t)s[0], b = (uint8_t)s[1];
+  if (a == 0xD0 && b >= 0xB0 && b <= 0xBF) s[1] = (char)(b - 0x20);
+  else if (a == 0xD1 && b >= 0x80 && b <= 0x8F) { s[0] = (char)0xD0; s[1] = (char)(b + 0x20); }
 }
 
-// ---------- восход / закат ----------
-// Солнце над горизонтом и две стрелки: вверх - восход (жёлтый), вниз - закат (оранжевый)
-static void drawSunArrow(int x, int y, int s, bool up, uint16_t col) {
-  gfx.fillArc(x + s / 2, y + s * 3 / 4, s / 3, s / 3 - 1, 180, 360, col);
-  gfx.drawFastHLine(x + 2, y + s * 3 / 4, s - 4, col);
-  gfx.drawFastHLine(x + s / 5, y + s * 3 / 4 + 5, s * 3 / 5, col);
-  gfx.drawFastHLine(x + s / 3, y + s * 3 / 4 + 10, s / 3, col);
-  // лучи
-  gfx.drawLine(x + s / 2, y + s / 8, x + s / 2, y + s / 5, col);
-  gfx.drawLine(x + s / 6, y + s / 4, x + s / 4, y + s / 3, col);
-  gfx.drawLine(x + s * 5 / 6, y + s / 4, x + s * 3 / 4, y + s / 3, col);
-  // стрелки по бокам
-  for (int k = 0; k < 2; k++) {
-    const int ax = x + (k == 0 ? s / 5 : s * 4 / 5) - 4;
-    const int top = y, bot = y + s / 3 + 2;
-    const int stemH = (bot - top) * 3 / 5;
-    if (up) {
-      gfx.fillRect(ax, top + stemH, 8, bot - top - stemH, col);
-      gfx.fillTriangle(ax - 5, top + stemH + 1, ax + 13, top + stemH + 1, ax + 4, top, col);
-    } else {
-      gfx.fillRect(ax, top, 8, stemH, col);
-      gfx.fillTriangle(ax - 5, top + stemH, ax + 13, top + stemH, ax + 4, bot, col);
-    }
+static const char* moonPhaseRu(double ph) {
+  if (ph < 0.03 || ph >= 0.97) return "Новолуние";
+  if (ph < 0.22) return "Растущий серп";
+  if (ph < 0.28) return "Первая четверть";
+  if (ph < 0.47) return "Растущая Луна";
+  if (ph < 0.53) return "Полнолуние";
+  if (ph < 0.72) return "Убывающая Луна";
+  if (ph < 0.78) return "Последняя четверть";
+  return "Стареющий серп";
+}
+
+// Считывает уличный датчик (Wi-Fi / MQTT), аналогично главному экрану погоды
+static void readOutdoorSensor(bool& hasT, float& outT, bool& hasH, float& outH, bool& hasP, int& outPMm) {
+  hasT = hasH = hasP = false;
+  float wt = NAN, wh = NAN, wp = NAN;
+  bool wOk = wsensorsMain(wt, wh, wp);
+
+  int srcT = integrationsMainSource(MAIN_VAL_TEMP);
+  if (srcT == MAIN_SRC_WIFI || srcT == 0) {
+    if (wOk && isfinite(wt)) { outT = wt; hasT = true; }
+  } else if (integrationsMainMqtt(MAIN_VAL_TEMP, outT)) {
+    hasT = true;
+  }
+
+  int srcH = integrationsMainSource(MAIN_VAL_HUM);
+  if (srcH == MAIN_SRC_WIFI || srcH == 0) {
+    if (wOk && isfinite(wh)) { outH = wh; hasH = true; }
+  } else if (integrationsMainMqtt(MAIN_VAL_HUM, outH)) {
+    hasH = true;
+  }
+
+  int srcP = integrationsMainSource(MAIN_VAL_PRES);
+  float mp = NAN;
+  if (srcP == MAIN_SRC_WIFI || srcP == 0) {
+    if (wOk && isfinite(wp)) { outPMm = (int)lroundf(wp * 0.750062f); hasP = true; }
+  } else if (integrationsMainMqtt(MAIN_VAL_PRES, mp)) {
+    outPMm = (int)lroundf(mp); hasP = true;
   }
 }
 
-// ---------- компас ----------
-
-// ---------- шкала давления ----------
-static void drawPressHistory(int x, int y, int w, int h) {
-  if (histN < 3) return;
-  float lo = hist[0], hi = hist[0];
-  for (int i = 0; i < histN; i++) {
-    if (hist[i] < lo) lo = hist[i];
-    if (hist[i] > hi) hi = hist[i];
-  }
-  if (hi - lo < 1.0f) hi = lo + 1.0f;
-  const int bw = w / 16 - 3;
-  for (int i = 0; i < histN && i < 16; i++) {
-    const int si = histN - 1 - i;                         // слева самое старое
-    const int bh = 4 + (int)((hist[si] - lo) / (hi - lo) * (h - 6));
-    const int bx = x + i * (w / 16);
-    gfx.fillRect(bx, y + h - bh, bw, bh, (i == histN - 1) ? C_WHITE : C_LINE);
-  }
-  gfx.drawFastHLine(x, y + h + 2, w, C_LINE);
-}
-
-// Крупное показание: температура слева (при длинном числе шрифт меньше), влажность справа
-static void bigReading(int y, float t, float hum, uint16_t col, bool forceBig = false) {
-  char b[24];
-  snprintf(b, sizeof(b), "%+.1f", t);
-  const lgfx::IFont* f = F_D56;
-  gfx.setFont(f);
-  int tw = gfx.textWidth(b);
-  if (tw > COL2_W - 92) { f = F_D40; gfx.setFont(f); tw = gfx.textWidth(b); }
-  if (forceBig && f == F_D40 && tw <= COL2_W - 40) { f = F_D56; gfx.setFont(f); tw = gfx.textWidth(b); }
-  gfx.setTextColor(col, C_BG);
-  gfx.setTextDatum(textdatum_t::top_left);
-  gfx.drawString(b, COL2 + 4, y);
-  const int ry = y + (f == F_D56 ? 22 : 16);
-  gfx.drawCircle(COL2 + tw + 12, ry, 5, col);
-  gfx.drawCircle(COL2 + tw + 12, ry, 4, col);
-  if (!isnan(hum) && hum > 0) {
-    snprintf(b, sizeof(b), "%d%%", (int)lroundf(hum));
-    gfx.setFont(F_J32);
-    gfx.setTextColor(col, C_BG);
-    gfx.setTextDatum(textdatum_t::top_right);
-    gfx.drawString(b, COL2 + COL2_W - 6, y + 10);
-  }
-}
-
-// ---------- часы ----------
-static void drawClockArea(const tm* t) {
-  gfx.fillRect(COL2, 0, COL2_W, 112, C_BG);
-  if (!t) return;
-  uiClockDrawTime(COL2 + 30, 10, 84, t->tm_hour, t->tm_min, C_WHITE, -1);  // по центру колонки
-}
-
-void uiInfoOpen() {
-  gfx.fillScreen(C_BG);
-
-  gfx.drawFastVLine(COL1 + COL1_W + 4, 8, 464, C_LINE);
-  gfx.drawFastVLine(COL2 + COL2_W + 4, 8, 464, C_LINE);
-
-  tm now;
-  const bool ok = getLocalTime(&now, 0);
-  lastMinute = ok ? now.tm_min : -1;
-
-  // ---- прогноз: одна иконка, как на главном экране (вдвое крупнее) ----
-  {
-    const char* wcode = (hasWx && wx.hasCur) ? wx.cur.icon : "01d";
-    if (g_iconStyle != 0 || uiAnimFrames(uiAnimNameFor(wcode)) == 0) {   // кадры - рисует аниматор
-      if (!uiDrawPhaseIcon(wcode, COL1 + 2, 26)) uiDrawWeatherIcon2x(wcode, COL1 + 2, 26);
-    }
-  }
-  if (hasWx && wx.dayCount > 0) {
-    char b[32];
-    snprintf(b, sizeof(b), "%+.0f ... %+.0f", wx.days[0].tmin, wx.days[0].tmax);
-    txt(b, COL1 + 2, 156, F_D40, C_WHITE, textdatum_t::top_left);
-  }
-
-  // ---- давление только в мм ----
-  label("ДАВЛЕНИЕ", COL1, 204);
-  {
-    int pressMm = 0;
-    if (detectedSensor != SensorType::NONE && sensorFresh())
-      pressMm = (int)lroundf(homePressure * 0.750062f);   // с датчика станции, гПа -> мм
-    else if (hasWx && wx.hasCur)
-      pressMm = wx.cur.pressureMmHg;                      // нет датчика - из погоды
-    if (pressMm > 0) {
-    char b[24];
-    snprintf(b, sizeof(b), "%d", pressMm);
-    gfx.setFont(F_D40);
-    gfx.setTextColor(C_WHITE, C_BG);
-    gfx.setTextDatum(textdatum_t::top_left);
-    gfx.drawString(b, COL1, 224);
-    const int tw = gfx.textWidth(b);
-    txt("мм", COL1 + tw + 8, 242, F_J20, C_DIM, textdatum_t::top_left);
-    }
-  }
-  label("ИСТОРИЯ", COL1, 280);
-  drawPressHistory(COL1, 300, COL1_W, 52);
-  if (hasWx && wx.dayCount > 0) {
-    label("ВЕРОЯТНОСТЬ", COL1, 366);
-    char pb[16];
-    snprintf(pb, sizeof(pb), "%d", wx.popNow ? wx.popNow : (wx.dayCount ? wx.days[0].pop : 0));
-    gfx.setFont(F_D40);
-    gfx.setTextColor(C_BLUE, C_BG);
-    gfx.setTextDatum(textdatum_t::top_left);
-    gfx.drawString(pb, COL1, 408);
-    const int pw = gfx.textWidth(pb);
-    txt("%", COL1 + pw + 8, 402, F_J20, C_BLUE, textdatum_t::top_left);
-  }
-
-  // ---- часы ----
-  drawClockArea(ok ? &now : nullptr);
-
-  // ---- дом ----
-  gfx.drawFastHLine(COL2, 118, COL2_W, C_LINE);
-  label("ДОМ", COL2 + 4, 126, C_DIM);
-  float ht = NAN, hh = NAN, hp = NAN;
-  {
-    float t0 = NAN, h0 = NAN, p0 = NAN;
-    // температура и влажность - из тех же источников, что на экране «Дома»
-    if (wsensorsPick(wsensorsSrc(0), t0, h0, p0)) ht = t0;
-    float t1 = NAN, h1 = NAN, p1 = NAN;
-    if (wsensorsPick(wsensorsSrc(1), t1, h1, p1)) hh = h1;
-    if (isnan(ht) || isnan(hh)) {   // нет выбранных - берём «дома», затем «основной»
-      float a = NAN, b = NAN, c = NAN;
-      if (wsensorsHome(a, b, c) || wsensorsMain(a, b, c)) {
-        if (isnan(ht)) ht = a;
-        if (isnan(hh)) hh = b;
-      }
+static void readHomeSensor(float& ht, float& hh) {
+  ht = NAN; hh = NAN;
+  float t0 = NAN, h0 = NAN, p0 = NAN;
+  if (wsensorsPick(wsensorsSrc(0), t0, h0, p0)) ht = t0;
+  float t1 = NAN, h1 = NAN, p1 = NAN;
+  if (wsensorsPick(wsensorsSrc(1), t1, h1, p1)) hh = h1;
+  if (isnan(ht) || isnan(hh)) {
+    float a = NAN, b = NAN, c = NAN;
+    if (wsensorsHome(a, b, c)) {
+      if (isnan(ht)) ht = a;
+      if (isnan(hh)) hh = b;
     }
   }
   if (isnan(ht) && detectedSensor != SensorType::NONE && sensorFresh()) {
-    ht = homeTemp;              // датчик самой станции
+    ht = homeTemp;
     hh = homeHumidity;
-  }
-  if (!isnan(ht)) {
-    bigReading(150, ht, hh, C_BLUE, true);   // размер числа как у «УЛИЦЫ»
-  } else {
-    txt("нет данных", COL2 + 4, 164, F_J20, C_DIM, textdatum_t::top_left);
-  }
-
-  // ---- улица ----
-  gfx.drawFastHLine(COL2, 250, COL2_W, C_LINE);
-  label("УЛИЦА", COL2 + 4, 258, C_DIM);
-  if (hasWx && wx.hasCur) {
-    { float wt = NAN, wh = NAN, wp = NAN;
-      const bool okM = wsensorsMain(wt, wh, wp);   // основной датчик Wi-Fi
-      if (okM && !isnan(wt))
-        bigReading(282, wt, isnan(wh) ? (float)wx.cur.humidity : wh, C_GREEN);
-      else
-        bigReading(282, wx.cur.temp, (float)wx.cur.humidity, C_GREEN); }   // нет датчика - из интернета
-    char b[48];
-    snprintf(b, sizeof(b), "ощущается %+.1f", wx.cur.feels);
-    txt(b, COL2 + 4, 360, F_J20, C_DIM, textdatum_t::top_left);
-  } else {
-    txt("нет данных", COL2 + 4, 294, F_J20, C_DIM, textdatum_t::top_left);
-  }
-  gfx.drawFastHLine(COL2, 394, COL2_W, C_LINE);
-  if (hasWx && wx.hasCur) {
-    char b[64];
-    snprintf(b, sizeof(b), "облачность %d %%", wx.cur.clouds);
-    txt(b, COL2 + 4, 404, F_J20, C_DIM, textdatum_t::top_left);
-    snprintf(b, sizeof(b), "ветер %.1f м/с %s", wx.cur.wind, WIND_SHORT[((wx.cur.windDeg + 22) / 45) % 8]);
-    txt(b, COL2 + 4, 434, F_J16, C_DIM, textdatum_t::top_left);
-  }
-
-  // ---- компас ----
-  // большая фаза луны вместо компаса ветра
-  {
-    const time_t ts2 = ok ? mktime(&now) : time(nullptr);
-    const double syn2 = 29.530588853;
-    double ph2 = fmod(((double)ts2 - 947182440.0) / 86400.0 / syn2, 1.0);
-    if (ph2 < 0) ph2 += 1.0;
-    const int SZ = 264;                       // крупный размер
-    static uint16_t* mbuf = nullptr;
-    if (!mbuf) mbuf = (uint16_t*)heap_caps_malloc(SZ * SZ * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (mbuf && moonCount() > 0) {
-      int idx2 = (int)lroundf((ph2 + 0.5f) * (float)moonCount()) % moonCount();   // набор начинается с полной луны
-      if (idx2 < 0) idx2 += moonCount();
-      const uint16_t* src2 = moonFrame(idx2);
-      for (int y2 = 0; y2 < SZ; y2++) {
-        const int sy2 = y2 * moonH() / SZ;
-        for (int x2 = 0; x2 < SZ; x2++) mbuf[y2 * SZ + x2] = src2[sy2 * moonW() + x2 * moonW() / SZ];
-      }
-      bool oldSwap = gfx.getSwapBytes();
-      gfx.setSwapBytes(true);
-      gfx.pushImage(COL3 + COL3_W / 2 - SZ / 2, 108, SZ, SZ, mbuf);
-      gfx.setSwapBytes(oldSwap);
-    }
-    char pb2[16];
-    snprintf(pb2, sizeof(pb2), "%d %%", (int)lroundf((1.0f - cosf((float)ph2 * 2.0f * (float)M_PI)) * 50.0f));
-    txt(pb2, COL3 + COL3_W / 2, 108 + SZ + 2, F_J20, C_DIM, textdatum_t::top_center);
-  }
-
-  // ---- дата: число крупно, месяц рядом, день недели полностью ----
-  if (ok) {
-    char b[16];
-    snprintf(b, sizeof(b), "%d", now.tm_mday);
-    gfx.setFont(F_D56);
-    gfx.setTextColor(C_YEL, C_BG);
-    gfx.setTextDatum(textdatum_t::top_left);
-    gfx.drawString(b, COL3 + 2, 18);
-    const int nw = gfx.textWidth(b);
-    gfx.setFont(F_J32);
-    const int mw = gfx.textWidth(MONTH_GEN[now.tm_mon]);
-    const bool small = (nw + 12 + mw) > (COL3_W - 6);
-    txt(MONTH_GEN[now.tm_mon], COL3 + nw + 12, small ? 34 : 30,
-        small ? F_J24 : F_J32, C_YEL, textdatum_t::top_left);
-    txt(WD_FULL[now.tm_wday], COL3 + 2, 82, F_J24, C_DIM, textdatum_t::top_left);
-  }
-
-  // ---- луна и рядом восход/закат ----
-  {
-    const time_t ts = ok ? mktime(&now) : time(nullptr);
-    const double syn = 29.530588853;
-    double ph = fmod(((double)ts - 947182440.0) / 86400.0 / syn, 1.0);
-    if (ph < 0) ph += 1.0;
-    // восход и закат с иконками
-    if (hasWx && wx.hasCur && wx.cur.sunrise && wx.cur.sunset) {
-      tm a, s;
-      localtime_r(&wx.cur.sunrise, &a);
-      localtime_r(&wx.cur.sunset, &s);
-      char t1[16], t2[16];
-      snprintf(t1, sizeof(t1), "%02d:%02d", a.tm_hour, a.tm_min);
-      snprintf(t2, sizeof(t2), "%02d:%02d", s.tm_hour, s.tm_min);
-      // восход и закат - в одну линию
-      drawSunArrow(COL3 + 12, 412, 62, true, C_YEL);
-      txt(t1, COL3 + 74, 430, F_J20, C_WHITE, textdatum_t::top_left);
-      drawSunArrow(COL3 + 132, 412, 62, false, C_OR);
-      txt(t2, COL3 + 194, 430, F_J20, C_WHITE, textdatum_t::top_left);
-    }
   }
 }
 
+static uint32_t calcSig(const tm* t) {
+  uint32_t h = 2166136261UL;
+  auto mix = [&](uint32_t v) { h ^= v; h *= 16777619UL; };
+  mix(uiStyleSig());
+  mix(g_clockFont);
+  mix(g_clockColor);
+  mix(t ? (uint32_t)(t->tm_yday * 1440 + t->tm_hour * 60 + t->tm_min) : 0xFFFFU);
+  mix(sfNavToastActive() ? 1U : 0U);
+  mix((uint32_t)wx.updated);
+
+  bool outHasT = false, outHasH = false, outHasP = false;
+  float outT = NAN, outH = NAN;
+  int outPMm = 0;
+  readOutdoorSensor(outHasT, outT, outHasH, outH, outHasP, outPMm);
+  mix(outHasT ? (uint32_t)lroundf(outT * 10.0f) : 0x7FFF0001UL);
+  mix(outHasH ? (uint32_t)lroundf(outH) : 0x7FFF0002UL);
+  mix(outHasP ? (uint32_t)outPMm : 0x7FFF0003UL);
+  mix((uint32_t)histN);
+  if (histN > 0) mix((uint32_t)lroundf(hist[0] * 10.0f));
+
+  float ht = NAN, hh = NAN;
+  readHomeSensor(ht, hh);
+  mix(isnan(ht) ? 0x7FFF0004UL : (uint32_t)lroundf(ht * 10.0f));
+  mix((isnan(hh) || hh <= 0) ? 0x7FFF0005UL : (uint32_t)lroundf(hh));
+  return h;
+}
+
+static void renderAll(const tm* t) {
+  if (!uiV3EnsureSprite()) return;
+  LGFX_Sprite& s = g_v3Spr;
+
+  uiStyleBg(s, ST_CYAN);
+
+  bool outHasT = false, outHasH = false, outHasP = false;
+  float outT = NAN, outH = NAN;
+  int outPMm = 0;
+  readOutdoorSensor(outHasT, outT, outHasH, outH, outHasP, outPMm);
+
+  int pressMm = 0;
+  bool pressSens = false;
+  if (outHasP && outPMm > 650) { pressMm = outPMm; pressSens = true; }
+  else if (detectedSensor != SensorType::NONE && sensorFresh()) {
+    pressMm = (int)lroundf(homePressure * 0.750062f); pressSens = true;
+  } else if (hasWx && wx.hasCur) {
+    pressMm = wx.cur.pressureMmHg;
+  }
+
+  float ht = NAN, hh = NAN;
+  readHomeSensor(ht, hh);
+
+  // ==========================================================================
+  // КОЛОНКА 1 (x = 14..230, w = 216): Погода + Барометр + Осадки
+  // ==========================================================================
+  const int C1X = 14, C1W = 216;
+
+  // 1A: Карточка погоды (y = 12..178)
+  uiStyleCard(s, C1X, 12, C1W, 166, 16);
+  const char* wcode = (hasWx && wx.hasCur) ? wx.cur.icon : "03d";
+  uiStyleDrawWxIcon(s, wcode, C1X + C1W / 2, 66, 76);
+  if (hasWx && wx.hasCur && wx.cur.desc[0]) {
+    char d[64]; strlcpy(d, wx.cur.desc, sizeof(d)); capitalizeRu(d);
+    sfDrawFit(s, d, C1X + C1W / 2, 120, C1W - 18, ST_SUB, SF_MC, SF15, SF12, SF12);
+  }
+  if (hasWx && wx.dayCount > 0) {
+    char b[32];
+    int tMin = (int)lroundf(wx.days[0].tmin);
+    int tMax = (int)lroundf(wx.days[0].tmax);
+    snprintf(b, sizeof(b), "%+d° … %+d°", tMin, tMax);
+    sfDrawFit(s, b, C1X + C1W / 2, 152, C1W - 18, ST_TEXT, SF_MC, SF20, SF15, SF12);
+  }
+
+  // 1B: Карточка давления + барограф (y = 188..350)
+  uiStyleCard(s, C1X, 188, C1W, 162, 16, pressSens ? ST_OK : 0);
+  sfDraw(s, SF12, "ДАВЛЕНИЕ", C1X + 14, 200, pressSens ? ST_OK : ST_DIM, SF_TL);
+  if (pressSens) s.fillCircle(C1X + 94, 205, 4, ST_OK);
+  if (histN >= 2 && pressMm > 0) {
+    int diff = (int)lroundf(hist[0] - hist[min(histN - 1, 3)]);
+    if (diff != 0) {
+      char db[20]; snprintf(db, sizeof(db), "%+d мм", diff);
+      sfDraw(s, SF12, db, C1X + C1W - 14, 200, diff > 0 ? ST_OK : ST_ERR, SF_TR);
+    }
+  }
+  if (pressMm > 0) {
+    char pb[16]; snprintf(pb, sizeof(pb), "%d", pressMm);
+    int tw = sfDraw(s, SF34, pb, C1X + 14, 222, ST_TEXT, SF_TL);
+    sfDraw(s, SF15, "мм рт.ст.", C1X + 20 + tw, 236, ST_DIM, SF_TL);
+  } else {
+    sfDraw(s, SF26, "--- мм", C1X + 14, 226, ST_MUTE, SF_TL);
+  }
+
+  // Столбиковый барограф (y = 276..334)
+  const int bx0 = C1X + 14, by0 = 276, bw = C1W - 28, bh = 56;
+  if (histN >= 2) {
+    float lo = hist[0], hi = hist[0];
+    for (int i = 0; i < histN; i++) {
+      if (hist[i] < lo) lo = hist[i];
+      if (hist[i] > hi) hi = hist[i];
+    }
+    if (hi - lo < 2.0f) { lo -= 1.0f; hi += 1.0f; }
+    const int step = bw / 16;
+    const int barW = max(4, step - 3);
+    for (int i = 0; i < histN && i < 16; i++) {
+      const int si = histN - 1 - i;
+      const int hBar = 6 + (int)((hist[si] - lo) / (hi - lo) * (float)(bh - 8));
+      const int bx = bx0 + i * step;
+      uint16_t bc = (i == histN - 1) ? ST_CYAN : ST_RGB16(46, 68, 98);
+      s.fillRoundRect(bx, by0 + bh - hBar, barW, hBar, 2, bc);
+    }
+  } else {
+    sfDraw(s, SF12, "накопление истории...", C1X + C1W / 2, by0 + bh / 2, ST_MUTE, SF_MC);
+  }
+  s.drawFastHLine(bx0, by0 + bh + 2, bw, ST_LINE);
+
+  // 1C: Карточка осадков сегодня (y = 360..468)
+  int pop = (hasWx && wx.dayCount > 0) ? (wx.popNow ? wx.popNow : wx.days[0].pop) : 0;
+  uiStyleCard(s, C1X, 360, C1W, 108, 16, pop >= 50 ? ST_CYAN : 0);
+  sfDraw(s, SF12, "ОСАДКИ СЕГОДНЯ", C1X + 14, 372, ST_DIM, SF_TL);
+  sfIconDrop(s, C1X + C1W - 22, 378, 14, pop >= 40 ? ST_CYAN : ST_DIM);
+  {
+    char pb[16]; snprintf(pb, sizeof(pb), "%d", pop);
+    int pw = sfDraw(s, SF34, pb, C1X + 14, 395, pop >= 40 ? ST_CYAN : ST_TEXT, SF_TL);
+    sfDraw(s, SF20, "%", C1X + 20 + pw, 405, ST_DIM, SF_TL);
+  }
+  s.fillRoundRect(C1X + 14, 444, C1W - 28, 10, 5, ST_RGB16(20, 30, 48));
+  int fw = (C1W - 28) * constrain(pop, 0, 100) / 100;
+  if (fw > 6) sfFillGradHBar(s, C1X + 14, 444, fw, 10, 5, ST_CYAN, ST_RGB16(96, 165, 250));
+
+  // ==========================================================================
+  // КОЛОНКА 2 (x = 242..546, w = 304): Крупные часы + Дом + Улица + Ветер/IP
+  // ==========================================================================
+  const int C2X = 242, C2W = 304;
+
+  // 2A: Часы (y = 12..136)
+  if (t && g_clockFont == 6) {
+    char hStr[4], mStr[4];
+    snprintf(hStr, sizeof(hStr), "%02d", t->tm_hour);
+    snprintf(mStr, sizeof(mStr), "%02d", t->tm_min);
+    const int cw = 138, ch = 114, cy = 17;
+    const int xL = C2X;
+    const int xR = C2X + C2W - cw;
+    uiStyleDrawFlipCard(s, xL, cy, cw, ch, hStr);
+    uiStyleDrawFlipCard(s, xR, cy, cw, ch, mStr);
+    const int midX = (xL + cw + xR) / 2;
+    sfFillRadialGlow(s, midX, cy + 38, 10, ST_GOLD, 110);
+    sfFillRadialGlow(s, midX, cy + 76, 10, ST_GOLD, 110);
+    s.fillCircle(midX, cy + 38, 5, ST_GOLD);
+    s.fillCircle(midX, cy + 76, 5, ST_GOLD);
+  } else {
+    uiStyleCard(s, C2X, 12, C2W, 124, 16);
+    if (t) {
+      int h = 98;
+      int cw = uiClockMeasureTime(h, t->tm_hour, t->tm_min);
+      if (cw > C2W - 18) { h = h * (C2W - 18) / cw; cw = uiClockMeasureTime(h, t->tm_hour, t->tm_min); }
+      uiClockDrawTimeTo(s, C2X + (C2W - cw) / 2, 12 + (124 - h) / 2, h, t->tm_hour, t->tm_min,
+                        rgb24(g_clockColor), (g_clockFont <= 4), ST_RGB16(24, 34, 52));
+    }
+  }
+
+  // 2B: Карточка «ДОМА» (y = 146..250)
+  uiStyleCard(s, C2X, 146, C2W, 104, 16, !isnan(ht) ? ST_CYAN : 0);
+  sfIconHouse(s, C2X + 16, 157, 13, ST_CYAN);
+  sfDraw(s, SF12, "ДОМА", C2X + 34, 158, ST_CYAN, SF_TL);
+  if (!isnan(ht)) {
+    char tb[20];
+    float tv = fabsf(ht) < 0.05f ? 0.0f : ht;
+    snprintf(tb, sizeof(tb), tv > 0.05f ? "+%.1f°" : "%.1f°", (double)tv);
+    SfFontId tf = (sfTextWidth(SF68, tb) <= C2W - 96) ? SF68 : SF34;
+    sfDraw(s, tf, tb, C2X + 16, tf == SF68 ? 178 : 192, ST_TEXT, SF_TL);
+    if (!isnan(hh) && hh > 0) {
+      char hb[16]; snprintf(hb, sizeof(hb), "%d%%", (int)lroundf(hh));
+      sfDraw(s, SF26, hb, C2X + C2W - 16, 200, ST_CYAN, SF_TR);
+    }
+  } else {
+    sfDraw(s, SF20, "нет датчика", C2X + 16, 198, ST_MUTE, SF_TL);
+  }
+
+  // 2C: Карточка «УЛИЦА» (y = 260..384)
+  uiStyleCard(s, C2X, 260, C2W, 124, 16, outHasT ? ST_OK : 0);
+  sfDraw(s, SF12, "УЛИЦА", C2X + 16, 273, outHasT ? ST_OK : ST_DIM, SF_TL);
+  {
+    const char* srcLbl = outHasT ? "ДАТЧИК" : "ИНТЕРНЕТ";
+    int bw = sfTextWidth(SF12, srcLbl) + (outHasT ? 32 : 34);
+    uiStyleDrawSourceBadge(s, C2X + C2W - 14 - bw, 267, outHasT, srcLbl);
+  }
+
+  if (outHasT || (hasWx && wx.hasCur)) {
+    float effT = outHasT ? outT : wx.cur.temp;
+    float effH = outHasH ? outH : ((hasWx && wx.hasCur) ? (float)wx.cur.humidity : NAN);
+    float tv = fabsf(effT) < 0.05f ? 0.0f : effT;
+    char tb[20]; snprintf(tb, sizeof(tb), tv > 0.05f ? "+%.1f°" : "%.1f°", (double)tv);
+    uint16_t tCol = (tv < 0.0f) ? ST_COLD : (outHasT ? ST_OK : ST_TEXT);
+    SfFontId tf = (sfTextWidth(SF68, tb) <= C2W - 96) ? SF68 : SF34;
+    sfDraw(s, tf, tb, C2X + 16, tf == SF68 ? 295 : 306, tCol, SF_TL);
+    if (!isnan(effH) && effH > 0) {
+      char hb[16]; snprintf(hb, sizeof(hb), "%d%%", (int)lroundf(effH));
+      sfDraw(s, SF26, hb, C2X + C2W - 16, 314, ST_SUB, SF_TR);
+    }
+    if (hasWx && wx.hasCur) {
+      char fb[48]; snprintf(fb, sizeof(fb), "Ощущается %+.1f°", (double)wx.cur.feels);
+      sfDraw(s, SF15, fb, C2X + 16, 358, ST_DIM, SF_TL);
+    }
+  } else {
+    sfDraw(s, SF20, "нет данных", C2X + 16, 314, ST_MUTE, SF_TL);
+  }
+
+  // 2D: Карточка «Ветер, Облачность и IP» (y = 394..468)
+  uiStyleCard(s, C2X, 394, C2W, 74, 16);
+  if (hasWx && wx.hasCur) {
+    char wb[48], cb[32];
+    snprintf(wb, sizeof(wb), "Ветер %.1f м/с %s", (double)wx.cur.wind, WIND_SHORT[((wx.cur.windDeg + 22) / 45) % 8]);
+    snprintf(cb, sizeof(cb), "Обл. %d%%", wx.cur.clouds);
+    sfDraw(s, SF15, wb, C2X + 16, 412, ST_TEXT, SF_ML);
+    sfDraw(s, SF15, cb, C2X + C2W - 16, 412, ST_DIM, SF_MR);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    char ipb[32]; snprintf(ipb, sizeof(ipb), "IP %s", WiFi.localIP().toString().c_str());
+    sfDraw(s, SF12, ipb, C2X + 16, 446, ST_RGB16(134, 174, 214), SF_ML);
+  }
+  if (hasWx && wx.updated > 0) {
+    tm ut{}; localtime_r(&wx.updated, &ut);
+    char ub[24]; snprintf(ub, sizeof(ub), "Обн. %02d:%02d", ut.tm_hour, ut.tm_min);
+    sfDraw(s, SF12, ub, C2X + C2W - 16, 446, ST_MUTE, SF_MR);
+  }
+
+  // ==========================================================================
+  // КОЛОНКА 3 (x = 558..786, w = 228): Дата + Луна + Дуга Солнца
+  // ==========================================================================
+  const int C3X = 558, C3W = 228;
+
+  // 3A: Карточка даты (y = 12..106)
+  uiStyleCard(s, C3X, 12, C3W, 94, 16, ST_GOLD);
+  if (t) {
+    char db[8]; snprintf(db, sizeof(db), "%d", t->tm_mday);
+    int nw = sfDraw(s, SF34, db, C3X + 16, 22, ST_GOLD, SF_TL);
+    sfDrawFit(s, MONTH_GEN[t->tm_mon], C3X + 24 + nw, 30, C3W - nw - 36, ST_GOLD, SF_TL, SF20, SF15, SF12);
+    char wd[32]; strlcpy(wd, WD_FULL[t->tm_wday], sizeof(wd)); capitalizeRu(wd);
+    sfDrawFit(s, wd, C3X + 16, 68, C3W - 32, ST_SUB, SF_TL, SF20, SF15, SF12);
+  }
+
+  // 3B: Карточка Луны (y = 116..356)
+  uiStyleCard(s, C3X, 116, C3W, 240, 16);
+  {
+    const time_t ts2 = time(nullptr);
+    const double syn2 = 29.530588853;
+    double ph2 = fmod(((double)ts2 - 947182440.0) / 86400.0 / syn2, 1.0);
+    if (ph2 < 0) ph2 += 1.0;
+    const int SZ = 176;
+    if (moonCount() > 0) {
+      int idx2 = (int)lroundf((ph2 + 0.5f) * (float)moonCount()) % moonCount();
+      if (idx2 < 0) idx2 += moonCount();
+      uiStyleDrawMoon(s, moonFrame(idx2), moonW(), moonH(), C3X + (C3W - SZ) / 2, 128, SZ, true);
+    }
+    int pct = (int)lroundf((1.0f - cosf((float)ph2 * 2.0f * (float)M_PI)) * 50.0f);
+    char pb[24]; snprintf(pb, sizeof(pb), "Луна %d%%", pct);
+    sfDraw(s, SF15, pb, C3X + C3W / 2, 317, ST_TEXT, SF_MC);
+    sfDrawFit(s, moonPhaseRu(ph2), C3X + C3W / 2, 338, C3W - 18, ST_DIM, SF_MC, SF12, SF12, SF12);
+  }
+
+  // 3C: Карточка Восход / Закат со сплошной дугой Солнца (y = 366..468)
+  uiStyleCard(s, C3X, 366, C3W, 102, 16);
+  sfDraw(s, SF12, "СВЕТОДЕНЬ", C3X + 14, 376, ST_DIM, SF_TL);
+  if (hasWx && wx.hasCur && wx.cur.sunrise > 0 && wx.cur.sunset > wx.cur.sunrise) {
+    int dm = (int)((wx.cur.sunset - wx.cur.sunrise) / 60);
+    char dl[20]; snprintf(dl, sizeof(dl), "%dч %02dм", dm / 60, dm % 60);
+    sfDraw(s, SF12, dl, C3X + C3W - 14, 376, ST_GOLD, SF_TR);
+  }
+  uiStyleDrawSunArc(s, C3X + 6, 392, C3W - 12, 70,
+                    (hasWx && wx.hasCur) ? wx.cur.sunrise : 0,
+                    (hasWx && wx.hasCur) ? wx.cur.sunset  : 0);
+
+  sfNavToastDrawSprite(s);
+  gfxPushSpriteDiff(s);
+}
+
+void uiInfoOpen() {
+  s_lastSig = 0xFFFFFFFFUL;
+  s_lastCheckMs = 0;
+  tm now{};
+  bool ok = localTimeNow(&now);
+  s_lastSig = calcSig(ok ? &now : nullptr);
+  renderAll(ok ? &now : nullptr);
+}
+
 void uiInfoTick(const tm* t) {
-  if (!t) return;
-  if (t->tm_min == lastMinute) return;
-  lastMinute = t->tm_min;
-  drawClockArea(t);
+  const uint32_t nowMs = millis();
+  if ((uint32_t)(nowMs - s_lastCheckMs) < 1000UL) return;
+  s_lastCheckMs = nowMs;
+  uint32_t sig = calcSig(t);
+  if (sig != s_lastSig) {
+    s_lastSig = sig;
+    renderAll(t);
+  }
+}
+
+void uiInfoSeedPressure(const float* newestFirst, int count) {
+  if (!newestFirst || count <= 0) return;
+  int n = count > 16 ? 16 : count;
+  for (int i = 0; i < n; i++) hist[i] = newestFirst[i];
+  histN = n;
+  s_lastSig = 0xFFFFFFFFUL;
 }
 
 void uiInfoSetWeather(const Weather& w) {
   wx = w;
   hasWx = w.hasCur || w.dayCount > 0;
-
-  // истории ещё нет - берём готовую из интернета (Open-Meteo, без ключа)
-  static uint32_t lastHistTry = 0;
-  if (histN < 8 && (uint32_t)(millis() - lastHistTry) > 60000UL) {
-    lastHistTry = millis();
-    const int got = weatherFetchPressureHistory(hist, 16);
-    if (got > histN) histN = got;
-    Serial.printf("История: получено %d точек\n", got);
-  }
-  if (w.hasCur) {
+  if (w.hasCur && w.cur.pressureMmHg > 650) {
     const float p = (float)w.cur.pressureMmHg;
-    if (histN == 0 || fabsf(p - hist[0]) > 0.4f) {
-      for (int i = 15; i > 0; i--) hist[i] = hist[i - 1];   // hist[0] - самое свежее
+    if (histN == 0 || fabsf(p - hist[0]) > 0.3f) {
+      for (int i = 15; i > 0; i--) hist[i] = hist[i - 1];
       hist[0] = p;
       if (histN < 16) histN++;
     }
   }
+  s_lastSig = 0xFFFFFFFFUL;
 }
 
-
-// Анимация иконки прогноза на втором экране (вызывать из loop в режиме INFO)
 void uiInfoAnimTick() {
-  if (g_iconStyle != 0) return;   // анимация только для пастельного стиля
-  static uint32_t lastMs = 0;
-  static char lastCode[4] = "";
-  const uint32_t now = millis();
-  if (now - lastMs < 160) return;
-  lastMs = now;
-  const char* code = (hasWx && wx.hasCur) ? wx.cur.icon : "01d";
-  const char* nm = uiAnimNameFor(code);
-  if (uiAnimFrames(nm) <= 0) return;          // нет кадров - остаётся статичная
-  if (strcmp(lastCode, code) != 0) {
-    strlcpy(lastCode, code, sizeof(lastCode));
-    gfx.fillRect(COL1 + 2, 26, 240, 116, C_BG);   // не затирать строку +2...+3 под иконкой
-  }
-  uiAnimDraw(nm, COL1 + 2 + 36, 26 + 18, 128, 92);
+  // В новом стиле векторная иконка рендерится прямо в спрайт без прямого мерцающего блита
 }

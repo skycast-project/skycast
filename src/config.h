@@ -1,4 +1,19 @@
 #pragma once
+#include <time.h>
+
+#define FW_VERSION    "4.1.0"
+
+// Атомарная проверка локального времени без гонки Arduino getLocalTime(&t, 0):
+// в Arduino-ESP32 getLocalTime(t, 0) имеет цикл while ((millis() - start) <= 0), который
+// пропускает чтение времени и возвращает false каждый раз при переключении тика 1 мс!
+static inline bool localTimeNow(struct tm* info) {
+  if (!info) return false;
+  time_t now = 0;
+  time(&now);
+  if (now < 1451606400L) return false;   // < 2016-01-01 — NTP ещё не синхронизирован
+  localtime_r(&now, info);
+  return info->tm_year > (2016 - 1900);
+}
 
 // ====== ЗНАЧЕНИЯ ПО УМОЛЧАНИЮ (первый запуск) ======
 // Править необязательно: если Wi-Fi не подключится, станция поднимет точку доступа

@@ -3,18 +3,38 @@
     "step": {
       "user": {
         "title": "Connect to SKYCAST station",
-        "description": "Enter the station IP address (shown at the bottom of its screen).",
+        "description": "Enter the station IP or skycast.local and credentials (if web password is set).",
         "data": {
-          "host": "IP address",
-          "name": "Name"
+          "host": "IP address or host",
+          "name": "Name",
+          "username": "Username",
+          "password": "Password (leave empty if none)",
+          "scan_interval": "Polling interval (seconds)"
         }
       }
     },
     "error": {
-      "cannot_connect": "Cannot reach /api/state. Check the address and network."
+      "cannot_connect": "Cannot reach /api/state. Check the address and network.",
+      "invalid_auth": "Invalid username or password."
     },
     "abort": {
       "already_configured": "This station is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "SKYCAST Options",
+        "data": {
+          "username": "Username",
+          "password": "Password",
+          "scan_interval": "Polling interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Station unreachable.",
+      "invalid_auth": "Invalid username or password."
     }
   }
 }

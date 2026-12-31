@@ -9,4 +9,5 @@ int  uiAnimFrames(const char* name);                // сколько кадро
 const uint16_t* uiAnimFrame(const char* name, int idx);
 int  uiAnimW(); int uiAnimH();
 bool uiAnimReady();   // набор загружен?
-void uiAnimDraw(const char* name, int x, int y, int w, int h);   // кадр по времени
+void uiAnimDraw(const char* name, int x, int y, int w, int h);                  // кадр по времени
+void uiAnimDrawFrame(const char* name, int frameIdx, int x, int y, int w, int h); // конкретный кадр без мерцания

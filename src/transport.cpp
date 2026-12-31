@@ -1,5 +1,8 @@
 #include "transport.h"
 #include "settings.h"
+#include "ui_fonts.h"
+#include "ui_style.h"
+#include "ui_v3.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -7,6 +10,7 @@
 #include "bus_stops_yar.h"
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <esp_heap_caps.h>
 #include "lgfx_crowpanel.h"
 
 static const int MAX_STOPS  = 3;
@@ -21,6 +25,8 @@ struct BusRoute {
   char next[MAX_NEXT][8];
   int  nextCount = 0;
   bool live = false;
+  char sched[4][8];
+  int  schedCount = 0;
 };
 
 struct BusStop {
@@ -29,14 +35,31 @@ struct BusStop {
   int routeCount = 0;
   bool hasData = false;
   uint32_t lastFetch = 0;
+  uint32_t retryIntervalMs = 60000UL;
+  char errMsg[72] = "";
 };
 
-static BusStop s_stops[MAX_STOPS];
-static int     s_stopCount = 0;
-static bool    s_dirty = true;
-static bool    s_direct = false;   // true - не использовать сервис роутера
+static BusStop* s_stops = nullptr;
+static int      s_stopCount = 0;
+static volatile bool s_dirty = true;
+static volatile bool s_direct = false;   // true - не использовать сервис роутера
+static SemaphoreHandle_t s_mux = nullptr;
+
+static void ensureBusMux() {
+  if (!s_mux) s_mux = xSemaphoreCreateMutex();
+  if (!s_stops) {
+    s_stops = (BusStop*)heap_caps_calloc(MAX_STOPS, sizeof(BusStop), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_stops) s_stops = (BusStop*)calloc(MAX_STOPS, sizeof(BusStop));
+  }
+}
+
+struct BusLock {
+  BusLock()  { ensureBusMux(); xSemaphoreTake(s_mux, portMAX_DELAY); }
+  ~BusLock() { xSemaphoreGive(s_mux); }
+};
 
 static void transportApplyStops(const char* const* stops, int count) {
+  BusLock l;
   s_stopCount = 0;
   for (int i = 0; i < count && i < MAX_STOPS; i++) {
     if (!stops[i] || !*stops[i]) continue;
@@ -65,6 +88,7 @@ static bool transportLoadCfg(const char* out[MAX_STOPS]) {
 }
 
 void transportBegin(const char* const* stops, int count) {
+  ensureBusMux();
   {
     Preferences p;
     if (p.begin("buscfg", true)) { s_direct = p.getUChar("direct", 0) != 0; p.end(); }
@@ -242,7 +266,12 @@ static time_t parseIso(const char* iso, int& tzOffsetMin) {
 
 static bool fetchDirect(BusStop& st) {
   uint32_t sid = findStationId(st.name);
-  if (!sid) { Serial.printf("transport: остановка «%s» не найдена в таблице\n", st.name); return false; }
+  if (!sid) {
+    Serial.printf("transport: остановка «%s» не найдена в таблице\n", st.name);
+    strlcpy(st.errMsg, "Остановка не найдена в справочнике", sizeof(st.errMsg));
+    st.retryIntervalMs = 15UL * 60000UL;
+    return false;
+  }
 
   char url[160];
   snprintf(url, sizeof(url), "https://api.yarobl.dtpax.ru/api/client/v1/stations/%u/routes", sid);
@@ -254,19 +283,39 @@ static bool fetchDirect(BusStop& st) {
   http.setConnectTimeout(8000);
   http.setTimeout(12000);
   http.useHTTP10(true);
-  if (!http.begin(client, url)) return false;
+  if (!http.begin(client, url)) {
+    strlcpy(st.errMsg, "Не удалось открыть соединение", sizeof(st.errMsg));
+    st.retryIntervalMs = 5UL * 60000UL;
+    return false;
+  }
   http.addHeader("User-Agent", "okhttp/4.12.0");
   http.addHeader("Accept", "application/json");
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     Serial.printf("transport direct %s HTTP %d\n", st.name, code);
     http.end();
+    if (code == 403) {
+      // dtpax.ru официально закрыл автоматический доступ к API (403 Forbidden) — не долбим TLS каждую минуту!
+      strlcpy(st.errMsg, "API dtpax.ru закрыл доступ (HTTP 403)", sizeof(st.errMsg));
+      st.retryIntervalMs = 15UL * 60000UL;
+    } else if (code < 0) {
+      snprintf(st.errMsg, sizeof(st.errMsg), "Нет связи с сервером транспорта (%d)", code);
+      st.retryIntervalMs = 5UL * 60000UL;
+    } else {
+      snprintf(st.errMsg, sizeof(st.errMsg), "Сервер транспорта ответил HTTP %d", code);
+      st.retryIntervalMs = 10UL * 60000UL;
+    }
     return false;
   }
   JsonDocument doc;
   DeserializationError je = deserializeJson(doc, http.getStream());
   http.end();
-  if (je) { Serial.printf("transport direct json: %s\n", je.c_str()); return false; }
+  if (je) {
+    Serial.printf("transport direct json: %s\n", je.c_str());
+    strlcpy(st.errMsg, "Ошибка разбора ответа транспорта", sizeof(st.errMsg));
+    st.retryIntervalMs = 5UL * 60000UL;
+    return false;
+  }
 
   st.routeCount = 0;
   time_t nowUtc = time(nullptr);   // epoch, как и parseIso()
@@ -308,6 +357,8 @@ static bool fetchDirect(BusStop& st) {
     st.routeCount++;
   }
   st.hasData = true;
+  st.errMsg[0] = 0;
+  st.retryIntervalMs = 60000UL;
   s_dirty = true;
   Serial.printf("transport direct: %s — %d маршрутов\n", st.name, st.routeCount);
   return true;
@@ -385,39 +436,120 @@ static void fetchStop(BusStop& st) {
       }
     }
     b.live = r["live"] | false;
+    b.schedCount = 0;
+    JsonArray sch = r["sched_at"].as<JsonArray>();
+    for (JsonVariant v : sch) {
+      if (b.schedCount >= 4) break;
+      const char* s = v | "";
+      if (s[0]) {
+        snprintf(b.sched[b.schedCount], sizeof(b.sched[0]), "%s", s);
+        b.schedCount++;
+      }
+    }
     st.routeCount++;
   }
   st.hasData = true;
+  st.errMsg[0] = 0;
+  st.retryIntervalMs = 60000UL;
   s_dirty = true;
   Serial.printf("transport: %s — %d маршрутов\n", st.name, st.routeCount);
 }
 
-void transportTick(uint32_t nowMs, bool activeScreen) {
-  for (int i = 0; i < s_stopCount; i++) {
-    BusStop& st = s_stops[i];
-    if (st.lastFetch == 0 || nowMs - st.lastFetch > 60000) fetchStop(st);
+void transportPollBackground() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  uint32_t nowMs = millis();
+
+  int count = 0;
+  { BusLock l; count = s_stopCount; }
+
+  for (int i = 0; i < count; i++) {
+    BusStop work;
+    bool need = false;
+    {
+      BusLock l;
+      if (i >= s_stopCount) break;
+      uint32_t iv = s_stops[i].retryIntervalMs ? s_stops[i].retryIntervalMs : 60000UL;
+      if (s_stops[i].lastFetch == 0 || (uint32_t)(nowMs - s_stops[i].lastFetch) > iv) {
+        work = s_stops[i];
+        need = true;
+      }
+    }
+    if (!need) continue;
+
+    // Сетевой запрос выполняется БЕЗ удержания мьютекса
+    fetchStop(work);
+
+    {
+      BusLock l;
+      if (i < s_stopCount && strcmp(s_stops[i].name, work.name) == 0) {
+        s_stops[i] = work;
+        s_dirty = true;
+      }
+    }
   }
+}
+
+void transportTick(uint32_t nowMs, bool activeScreen) {
+  (void)nowMs;
   if (activeScreen && s_dirty) transportDraw();
 }
 
 void transportForceRefresh() {
-  for (int i = 0; i < s_stopCount; i++) s_stops[i].lastFetch = 0;
+  BusLock l;
+  for (int i = 0; i < s_stopCount; i++) {
+    s_stops[i].lastFetch = 0;
+    s_stops[i].retryIntervalMs = 60000UL;
+  }
   s_dirty = true;
 }
 
 bool transportHasData() {
+  BusLock l;
   for (int i = 0; i < s_stopCount; i++) if (s_stops[i].hasData) return true;
   return false;
 }
 
+bool transportIsDirect() { return s_direct; }
+
 const char* transportStopName(int idx) {
+  BusLock l;
   if (idx < 0 || idx >= s_stopCount) return "";
   return s_stops[idx].name;
 }
 
-int transportStopCount() { return s_stopCount; }
+int transportStopCount() { BusLock l; return s_stopCount; }
+
+String transportSummaryText() {
+  BusStop snap[MAX_STOPS];
+  int cnt = 0;
+  {
+    BusLock l;
+    cnt = s_stopCount;
+    for (int i = 0; i < cnt; i++) snap[i] = s_stops[i];
+  }
+  if (cnt == 0) return "Остановки не настроены.";
+  String s;
+  for (int i = 0; i < cnt; i++) {
+    if (i > 0) s += "\n\n";
+    s += "🚌 " + String(snap[i].name) + ":";
+    if (!snap[i].hasData || snap[i].routeCount == 0) {
+      s += snap[i].errMsg[0] ? ("\n  ⚠ " + String(snap[i].errMsg)) : String("\n  нет данных");
+      continue;
+    }
+    for (int r = 0; r < snap[i].routeCount; r++) {
+      const BusRoute& b = snap[i].routes[r];
+      s += "\n  • №" + String(b.num) + " (" + String(b.end) + ") — ";
+      if (b.etaMin >= 0) s += String(b.etaMin) + " мин";
+      else if (b.at[0]) s += String(b.at);
+      else s += "—";
+      if (b.live) s += " 🟢";
+    }
+  }
+  return s;
+}
 
 void transportFillState(JsonDocument& doc) {
+  BusLock l;
   JsonArray bus = doc["bus"].to<JsonArray>();
   for (int s = 0; s < s_stopCount; s++) {
     const BusStop& st = s_stops[s];
@@ -434,12 +566,17 @@ void transportFillState(JsonDocument& doc) {
       o["live"] = b.live;
       JsonArray nxt = o["next"].to<JsonArray>();
       for (int k = 0; k < b.nextCount; k++) nxt.add(b.next[k]);
+      JsonArray sc = o["sched"].to<JsonArray>();
+      for (int k = 0; k < b.schedCount; k++) sc.add(b.sched[k]);
     }
   }
   JsonArray stops = doc["bus_stops"].to<JsonArray>();
+  const char* firstErr = nullptr;
   for (int s = 0; s < s_stopCount; s++) {
     stops.add(s_stops[s].name);
+    if (!firstErr && s_stops[s].errMsg[0]) firstErr = s_stops[s].errMsg;
   }
+  if (firstErr) doc["bus_error"] = firstErr;
 }
 
 void transportJson(String& out) {
@@ -449,67 +586,131 @@ void transportJson(String& out) {
   serializeJson(doc["bus"], out);
 }
 
-static void drawStopBlock(const BusStop& st, int x, int y, int w, int h) {
-  gfx.setTextDatum(lgfx::textdatum_t::top_left);
-  gfx.setTextSize(1.0f);
-  gfx.setFont(&fonts::lgfxJapanGothic_20);
-  gfx.setTextColor(0xFFC400, TFT_BLACK);
-  gfx.drawString(st.name, x, y);
+#define T_RGB16(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
-  int ry = y + 32;
+static void drawStopCard(LGFX_Sprite& spr, const BusStop& st, int x, int y, int w, int h) {
+  const uint16_t cCard = T_RGB16(15, 22, 36);
+  const uint16_t cBrd  = T_RGB16(36, 48, 68);
+  const uint16_t cDim  = T_RGB16(148, 163, 184);
+  const uint16_t cMute = T_RGB16(96, 112, 136);
+  const uint16_t cLive = T_RGB16(52, 211, 153);
+  const uint16_t cWarn = T_RGB16(251, 191, 36);
+  const uint16_t cCyan = T_RGB16(56, 189, 248);
+
+  uiStyleCard(spr, x, y, w, h, 16);
+
+  // Шапка остановки
+  spr.fillRoundRect(x + 14, y + 12, 6, 20, 3, cWarn);
+  sfDrawFit(spr, st.name, x + 28, y + 12, w - 130, TFT_WHITE, SF_TL, SF20, SF15, SF12);
+
   if (st.routeCount == 0) {
-    gfx.setFont(&fonts::lgfxJapanGothic_20);
-    gfx.setTextColor(0x8BA8C7, TFT_BLACK);
-    gfx.drawString("нет данных", x, ry);
+    if (st.errMsg[0]) {
+      sfDrawFit(spr, st.errMsg, x + 28, y + 48, w - 56, T_RGB16(248, 113, 113), SF_TL, SF15, SF12, SF12);
+      sfDraw(spr, SF12, "Роутер (500) и прямой API заблокированы сервером dtpax.ru",
+             x + 28, y + 76, cMute, SF_TL);
+    } else {
+      sfDraw(spr, SF15, st.hasData ? "Ближайших рейсов сейчас нет" : "Ожидание данных...",
+             x + 28, y + 48, cDim, SF_TL);
+    }
     return;
   }
+
+  const bool compact = (h < 130);
+  const int rowStep = compact ? 38 : 50;
+  int ry = y + (compact ? 42 : 46);
+
   for (int i = 0; i < st.routeCount; i++) {
+    if (ry + (compact ? 30 : 42) > y + h - 4) break;
     const BusRoute& b = st.routes[i];
-    gfx.setTextDatum(lgfx::textdatum_t::top_left);
-    gfx.setFont(&fonts::lgfxJapanGothic_32);
-    gfx.setTextColor(b.live ? TFT_GREEN : 0xFFC400, TFT_BLACK);
-    gfx.drawString(b.num, x, ry);
 
-    gfx.setFont(&fonts::lgfxJapanGothic_20);
-    gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-    gfx.setClipRect(x + 78, ry, w - 190, 44);
-    gfx.drawString(b.end, x + 78, ry + 8);
-    gfx.clearClipRect();
+    if (i > 0) spr.drawFastHLine(x + 14, ry - 5, w - 28, T_RGB16(26, 36, 54));
 
+    // Бейдж номера маршрута (изумрудный = GPS онлайн, янтарный = расписание)
+    const uint16_t badgeCol = b.live ? cLive : cWarn;
+    spr.fillRoundRect(x + 14, ry, 72, compact ? 28 : 34, 8,
+                      b.live ? T_RGB16(14, 52, 42) : T_RGB16(54, 42, 14));
+    spr.drawRoundRect(x + 14, ry, 72, compact ? 28 : 34, 8, badgeCol);
+    sfDrawFit(spr, b.num, x + 50, ry + (compact ? 14 : 17), 64, badgeCol, SF_MC, SF20, SF15, SF12);
+
+    // Конечная остановка + расписание
+    spr.setClipRect(x + 96, ry - 2, w - 224, compact ? 32 : 44);
+    sfDrawFit(spr, b.end[0] ? b.end : "Маршрут", x + 98, ry + (compact ? 6 : 2),
+              w - 228, TFT_WHITE, SF_TL, SF15, SF12, SF12);
+    if (!compact && b.schedCount > 0) {
+      char sb[96];
+      int n = snprintf(sb, sizeof(sb), "расписание: ");
+      for (int k = 0; k < b.schedCount && k < 3; k++) {
+        n += snprintf(sb + n, sizeof(sb) - n, "%s%s", k ? ", " : "", b.sched[k]);
+      }
+      sfDraw(spr, SF12, sb, x + 98, ry + 24, cMute, SF_TL);
+    } else if (!compact && b.nextCount > 1) {
+      char nb[64];
+      int n = snprintf(nb, sizeof(nb), "далее: ");
+      for (int k = 1; k < b.nextCount && k < MAX_NEXT; k++) {
+        n += snprintf(nb + n, sizeof(nb) - n, "%s%s", k > 1 ? ", " : "", b.next[k]);
+      }
+      sfDraw(spr, SF12, nb, x + 98, ry + 24, cMute, SF_TL);
+    }
+    spr.clearClipRect();
+
+    // Время прибытия (справа) + точка GPS
     char buf[16];
-    if (b.etaMin >= 0) snprintf(buf, sizeof(buf), "%d мин", b.etaMin);
-    else if (b.at[0]) snprintf(buf, sizeof(buf), "%s", b.at);
-    else snprintf(buf, sizeof(buf), "—");
-    gfx.setFont(&fonts::lgfxJapanGothic_24);
-    gfx.setTextColor(0x26D0FF, TFT_BLACK);
-    gfx.drawRightString(buf, x + w, ry + 6);
+    if (b.etaMin == 0)     strlcpy(buf, "сейчас", sizeof(buf));
+    else if (b.etaMin > 0) snprintf(buf, sizeof(buf), "%d мин", b.etaMin);
+    else if (b.at[0])      strlcpy(buf, b.at, sizeof(buf));
+    else                   strlcpy(buf, "—", sizeof(buf));
 
-    ry += 52;
-    if (ry > y + h - 30) break;
+    sfDraw(spr, SF20, buf, x + w - 16, ry + (compact ? 14 : 17), b.live ? cCyan : cWarn, SF_MR);
+    if (b.live) {
+      int bw = sfTextWidth(SF20, buf);
+      spr.fillCircle(x + w - 16 - bw - 10, ry + (compact ? 14 : 17), 4, cLive);
+    }
+
+    ry += rowStep;
   }
 }
 
 void transportDraw() {
-  gfx.fillScreen(TFT_BLACK);
-  gfx.setTextDatum(lgfx::textdatum_t::top_left);
-  gfx.setTextSize(1.0f);
-  gfx.setFont(&fonts::lgfxJapanGothic_32);
-  gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-  gfx.drawString("ТРАНСПОРТ", 24, 14);
-  gfx.drawFastHLine(20, 60, 760, 0x244B7A);
-
-  int blocks = s_stopCount > 0 ? s_stopCount : 1;
-  int blockH = (380 / (blocks > 2 ? 2 : blocks));
-  int y = 72;
-  for (int i = 0; i < s_stopCount; i++) {
-    drawStopBlock(s_stops[i], 24, y, 752, blockH);
-    y += blockH + 8;
-    if (i == 1 && s_stopCount > 2) { y = 72; }
+  BusStop snap[MAX_STOPS];
+  int cnt = 0;
+  {
+    BusLock l;
+    cnt = s_stopCount;
+    for (int i = 0; i < cnt; i++) snap[i] = s_stops[i];
+    s_dirty = false;
   }
 
-  gfx.setTextDatum(lgfx::textdatum_t::top_left);
-  gfx.setFont(&fonts::lgfxJapanGothic_16);
-  gfx.setTextColor(0x8BA8C7, TFT_BLACK);
-  gfx.drawString("касание — назад", 24, 452);
-  s_dirty = false;
+  if (!uiV3EnsureSprite()) return;
+  LGFX_Sprite& spr = g_v3Spr;
+
+  const uint16_t cDim  = T_RGB16(148, 163, 184);
+  const uint16_t cMute = T_RGB16(96, 112, 136);
+
+  uiStyleHeader(spr, "Транспорт", "< назад", ST_GOLD);
+
+  // Легенда GPS / расписание в шапке
+  const int lx1 = 228;
+  spr.fillCircle(lx1, 31, 4, T_RGB16(52, 211, 153));
+  int lw1 = sfDraw(spr, SF12, "GPS онлайн", lx1 + 10, 31, cDim, SF_ML);
+  const int lx2 = lx1 + 10 + lw1 + 18;
+  spr.fillCircle(lx2, 31, 4, T_RGB16(251, 191, 36));
+  sfDraw(spr, SF12, "расписание", lx2 + 10, 31, cDim, SF_ML);
+
+  if (cnt <= 0) {
+    uiStyleCard(spr, 76, 160, 648, 160, 18);
+    sfDraw(spr, SF20, "Остановки не настроены (см. /settings)", 400, 240, cDim, SF_MC);
+  } else {
+    // Без наложений для 1, 2 или 3 остановок!
+    const int topY = 74;
+    const int availH = 368;
+    const int gap = 12;
+    const int cardH = (availH - gap * (cnt - 1)) / cnt;
+    for (int i = 0; i < cnt; i++) {
+      drawStopCard(spr, snap[i], 24, topY + i * (cardH + gap), 752, cardH);
+    }
+  }
+
+  sfDraw(spr, SF12, "Касание — назад  •  Свайп влево/вправо — экраны", 400, 456, cMute, SF_TC);
+  sfNavToastDrawSprite(spr);
+  gfxPushSpriteDiff(spr);
 }

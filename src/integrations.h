@@ -8,6 +8,7 @@
 // поэтому НЕ стираются заливкой LittleFS и не требуют правок storage.cpp.
 // ============================================================
 #include <Arduino.h>
+#include <ArduinoJson.h>
 
 class AsyncWebServer;   // полностью объявлен в ESPAsyncWebServer.h
 
@@ -99,11 +100,69 @@ void integrationsSetWeatherEx(float feels, int clouds, int windDeg, float tmin, 
 #define IG_CMD_MAIN      9
 #define IG_CMD_INFO     10
 #define IG_CMD_WEATHER  11
-// arg - значение для IG_CMD_BRIGHT (яркость в процентах), можно nullptr
+#define IG_CMD_SMART    12
+#define IG_CMD_TIMER    13
+#define IG_CMD_WXTHEME  14
+#define IG_CMD_ROOMS    15
+#define IG_CMD_HOURLY   16
+#define IG_CMD_CALENDAR 17
+#define IG_CMD_ALARMS   18
+#define IG_CMD_MEDIA    19
+#define IG_CMD_PHOTO    20
+#define IG_CMD_CLKLAY   21
+#define IG_CMD_NOTES    22
+#define IG_CMD_AIR      23
+#define IG_CMD_CAM      24
+#define IG_CMD_LAMP     25
+#define IG_CMD_NET      26
+#define IG_CMD_RADAR    27
+#define IG_CMD_PLAN     28
+#define IG_CMD_HABITS   29
+#define IG_CMD_FINANCE  30
+#define IG_CMD_QR       31
+#define IG_CMD_DOODLE   32
+#define IG_CMD_FOCUS    33
+#define IG_CMD_AWAY     34
+#define IG_CMD_MORNING  35
+#define IG_CMD_CAM_POP  36
+#define IG_CMD_SHOP     37
+#define IG_CMD_FAMILY   38
+#define IG_CMD_ENERGY   39
+#define IG_CMD_SCHEDULE 40
+#define IG_CMD_CLIMATE  41
+#define IG_CMD_WORLD    42
+#define IG_CMD_DIAG     43
+#define IG_CMD_DND      44
+#define IG_CMD_LOCK     45
+#define IG_CMD_RED      46
+#define IG_CMD_TGBACKUP 47
+#define IG_CMD_DRAWER   48
+#define IG_CMD_SETTINGS 49
+#define IG_CMD_UITHEME  50
+// arg - значение для IG_CMD_BRIGHT (яркость %), IG_CMD_TIMER (сек), IG_CMD_AWAY (0/1), IG_CMD_CAM_POP (0..2)
 int integrationsTakeCommand(int* arg = nullptr);
 
-// Поставить команду в очередь (используется HTTP-API /api/cmd).
+// Поставить команду в очередь (используется HTTP-API /api/cmd и Telegram).
 void integrationsQueueCommand(int cmd, int arg = 0);
+
+// Удалённый тачскрин из браузера (POST /api/touch?x=...&y=...)
+void integrationsQueueTouch(int x, int y);
+bool integrationsTakeTouch(int& x, int& y);
+
+// Поставить MQTT-публикацию в потокобезопасную очередь (отправляется в фоновой задаче).
+bool integrationsPublishMqtt(const char* topic, const char* payload, bool retain = false);
+void integrationsResubscribeSmart();
+
+// Полноэкранное уведомление/тревога (из HA <base>/cmd/alert или Telegram /say)
+void integrationsPushAlert(const char* title, const char* body, bool urgent);
+bool integrationsTakeAlert(String& title, String& body, bool& urgent);
+
+// Отложенная безопасная запись NVS из loop()
+void integrationsFlushIfNeeded();
+
+// Экспорт / импорт для полного JSON-бэкапа
+void integrationsExportJson(JsonObject out);
+void integrationsImportJson(JsonObjectConst in);
 
 // Для веб-интерфейса
 IntegrationsConfig getIntegrationsConfig();

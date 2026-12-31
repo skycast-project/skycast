@@ -1,7 +1,13 @@
 #include "integrations.h"
+#include "web_psram.h"
+#include "config.h"
+#include "smart_home.h"
+#include "extra_data.h"
+#include "v4_data.h"
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <Preferences.h>
+#include <ArduinoJson.h>
 #include "settings.h"
 #include "sensors.h"
 #include "wsensors.h"
@@ -39,9 +45,39 @@ struct Snap {
 static IntegrationsConfig g_cfg;
 static Snap g_snap;
 static uint32_t g_cfgVersion = 1;
-static int g_cmdPending = IG_CMD_NONE;      // команда из Home Assistant, ждёт main.cpp
-static int g_cmdValue = 0;                  // аргумент команды (яркость)
+// Очередь входящих команд (Home Assistant / Web / Telegram -> main.cpp), FIFO на 8 команд
+struct CmdItem { int cmd; int val; };
+static const int CMD_Q_MAX = 8;
+static CmdItem g_cmdQ[CMD_Q_MAX];
+static int g_cmdHead = 0, g_cmdCount = 0;
+static void pushCmdLocked(int cmd, int val = 0) {
+  if (cmd == IG_CMD_NONE) return;
+  if (g_cmdCount < CMD_Q_MAX) {
+    g_cmdQ[(g_cmdHead + g_cmdCount) % CMD_Q_MAX] = { cmd, val };
+    g_cmdCount++;
+  } else {
+    g_cmdQ[(g_cmdHead + CMD_Q_MAX - 1) % CMD_Q_MAX] = { cmd, val };
+  }
+}
 static SemaphoreHandle_t g_mux = nullptr;
+static volatile bool g_integrSavePending = false;
+static volatile bool g_resubSmart = false;
+
+// Очередь исходящих MQTT-команд (плитки Умного дома и др.)
+struct MqttPubItem { String topic; String payload; bool retain; };
+static const int PUB_Q_MAX = 8;
+static MqttPubItem g_pubQ[PUB_Q_MAX];
+static int g_pubHead = 0, g_pubCount = 0;
+
+// Очередь удалённого тачскрина из браузера (/api/touch)
+static bool g_touchPending = false;
+static int  g_touchX = 0, g_touchY = 0;
+
+// Очередь полноэкранного уведомления/тревоги (HA cmd/alert, Telegram /say)
+static bool   g_alertPending = false;
+static String g_alertTitle;
+static String g_alertBody;
+static bool   g_alertUrgent = false;
 
 // Состояние для веб-страницы (под мьютексом)
 static bool g_mqttConnected = false;
@@ -194,23 +230,95 @@ static void mqttOnMessage(char *topic, uint8_t *payload, unsigned int len) {
     if (idx >= 0) {
       String what = tp.substring(idx + 5);
       String v;
-      v.reserve(len + 1);
-      for (unsigned int i = 0; i < len && i < 16; i++) v += (char)payload[i];
+      unsigned int maxCopy = (what == "alert") ? 240 : 24;
+      v.reserve(min(len, maxCopy) + 1);
+      for (unsigned int i = 0; i < len && i < maxCopy; i++) v += (char)payload[i];
       v.trim();
+      if (what == "alert") {
+        String title = "Умный дом", body = v;
+        bool urgent = true;
+        if (v.startsWith("{")) {
+          JsonDocument doc;
+          if (!deserializeJson(doc, v)) {
+            if (!doc["title"].isNull()) title = String(doc["title"] | "Умный дом");
+            if (!doc["body"].isNull())  body  = String(doc["body"] | "");
+            else if (!doc["msg"].isNull()) body = String(doc["msg"] | "");
+            if (!doc["urgent"].isNull()) urgent = doc["urgent"].as<bool>();
+          }
+        }
+        if (body.length()) integrationsPushAlert(title.c_str(), body.c_str(), urgent);
+        return;
+      }
       Lock l;
-      if (what == "reboot") g_cmdPending = IG_CMD_REBOOT;
-      else if (what == "screen") g_cmdPending = IG_CMD_SCREEN;
-      else if (what == "home")   g_cmdPending = IG_CMD_HOME;
-      else if (what == "clock")  g_cmdPending = IG_CMD_CLOCK;
-      else if (what == "clock_wx") g_cmdPending = IG_CMD_CLOCK_WX;
-      else if (what == "clock_pro") g_cmdPending = IG_CMD_CLOCK_PRO;
-      else if (what == "bus")       g_cmdPending = IG_CMD_BUS;
-      else if (what == "brightness") {
+      if (what == "reboot")         pushCmdLocked(IG_CMD_REBOOT);
+      else if (what == "screen")    pushCmdLocked(IG_CMD_SCREEN);
+      else if (what == "home")      pushCmdLocked(IG_CMD_HOME);
+      else if (what == "smart")     pushCmdLocked(IG_CMD_SMART);
+      else if (what == "rooms")     pushCmdLocked(IG_CMD_ROOMS);
+      else if (what == "hourly")    pushCmdLocked(IG_CMD_HOURLY);
+      else if (what == "calendar")  pushCmdLocked(IG_CMD_CALENDAR);
+      else if (what == "alarms")    pushCmdLocked(IG_CMD_ALARMS);
+      else if (what == "media")     pushCmdLocked(IG_CMD_MEDIA);
+      else if (what == "photo")     pushCmdLocked(IG_CMD_PHOTO);
+      else if (what == "notes")     pushCmdLocked(IG_CMD_NOTES);
+      else if (what == "air")       pushCmdLocked(IG_CMD_AIR);
+      else if (what == "cam") {
+        if (v.length()) pushCmdLocked(IG_CMD_CAM_POP, constrain(v.toInt(), 0, 2));
+        else            pushCmdLocked(IG_CMD_CAM);
+      }
+      else if (what == "lamp")      pushCmdLocked(IG_CMD_LAMP);
+      else if (what == "net")       pushCmdLocked(IG_CMD_NET);
+      else if (what == "radar")     pushCmdLocked(IG_CMD_RADAR);
+      else if (what == "plan")      pushCmdLocked(IG_CMD_PLAN);
+      else if (what == "habits")    pushCmdLocked(IG_CMD_HABITS);
+      else if (what == "finance")   pushCmdLocked(IG_CMD_FINANCE);
+      else if (what == "qr")        pushCmdLocked(IG_CMD_QR);
+      else if (what == "doodle")    pushCmdLocked(IG_CMD_DOODLE);
+      else if (what == "focus")     pushCmdLocked(IG_CMD_FOCUS);
+      else if (what == "shop")      pushCmdLocked(IG_CMD_SHOP);
+      else if (what == "family")    pushCmdLocked(IG_CMD_FAMILY);
+      else if (what == "energy")    pushCmdLocked(IG_CMD_ENERGY);
+      else if (what == "schedule")  pushCmdLocked(IG_CMD_SCHEDULE);
+      else if (what == "climate")   pushCmdLocked(IG_CMD_CLIMATE);
+      else if (what == "world")     pushCmdLocked(IG_CMD_WORLD);
+      else if (what == "diag")      pushCmdLocked(IG_CMD_DIAG);
+      else if (what == "drawer")    pushCmdLocked(IG_CMD_DRAWER);
+      else if (what == "backup")    pushCmdLocked(IG_CMD_TGBACKUP);
+      else if (what == "dnd") {
+        String vl = v; vl.toLowerCase();
+        int dv = vl.length() ? ((vl == "1" || vl == "on" || vl == "true") ? 1 : 0) : -1;
+        pushCmdLocked(IG_CMD_DND, dv);
+      } else if (what == "lock") {
+        String vl = v; vl.toLowerCase();
+        int lv = vl.length() ? ((vl == "1" || vl == "on" || vl == "true") ? 1 : 0) : -1;
+        pushCmdLocked(IG_CMD_LOCK, lv);
+      } else if (what == "red") {
+        String vl = v; vl.toLowerCase();
+        int rv = vl.length() ? ((vl == "1" || vl == "on" || vl == "true") ? 1 : 0) : -1;
+        pushCmdLocked(IG_CMD_RED, rv);
+      }
+      else if (what == "morning")   pushCmdLocked(IG_CMD_MORNING);
+      else if (what == "away") {
+        String vl = v; vl.toLowerCase();
+        int av = vl.length() ? ((vl == "1" || vl == "on" || vl == "true") ? 1 : 0) : -1;
+        pushCmdLocked(IG_CMD_AWAY, av);
+      }
+      else if (what == "clock")     pushCmdLocked(IG_CMD_CLOCK);
+      else if (what == "clock_wx")  pushCmdLocked(IG_CMD_CLOCK_WX);
+      else if (what == "clock_pro") pushCmdLocked(IG_CMD_CLOCK_PRO);
+      else if (what == "bus")       pushCmdLocked(IG_CMD_BUS);
+      else if (what == "main")      pushCmdLocked(IG_CMD_MAIN);
+      else if (what == "info")      pushCmdLocked(IG_CMD_INFO);
+      else if (what == "wxtheme")   pushCmdLocked(IG_CMD_WXTHEME, v.length() ? v.toInt() : -1);
+      else if (what == "clklay")    pushCmdLocked(IG_CMD_CLKLAY, v.length() ? v.toInt() : -1);
+      else if (what == "timer") {
+        int mins = v.toInt();
+        pushCmdLocked(IG_CMD_TIMER, mins > 0 ? mins * 60 : 0);
+      } else if (what == "brightness") {
         int b = v.toInt();
         if (b < 5) b = 5;
         if (b > 100) b = 100;
-        g_cmdPending = IG_CMD_BRIGHT;
-        g_cmdValue = b;
+        pushCmdLocked(IG_CMD_BRIGHT, b);
       }
       return;
     }
@@ -220,6 +328,9 @@ static void mqttOnMessage(char *topic, uint8_t *payload, unsigned int len) {
   String raw;
   raw.reserve(len);
   for (unsigned int i = 0; i < len; i++) raw += (char)payload[i];
+  smartOnMqttMessage(topic, raw.c_str());
+  extraOnMqtt(topic, raw.c_str());
+  v4OnMqtt(topic, raw.c_str());
   String t(topic);
   Lock l;
   bool changed = false;
@@ -377,7 +488,161 @@ void setIntegrationsConfig(const IntegrationsConfig &in) {
     g_cfgVersion++;
     rxClearLocked();   // подписки/датчики могли измениться - старые значения не показываем
   }
-  saveToNvs(c);
+  g_integrSavePending = true;
+}
+
+void integrationsFlushIfNeeded() {
+  if (!g_integrSavePending) return;
+  g_integrSavePending = false;
+  IntegrationsConfig snap = getIntegrationsConfig();
+  saveToNvs(snap);
+}
+
+bool integrationsPublishMqtt(const char* topic, const char* payload, bool retain) {
+  ensureMux();
+  if (!topic || !topic[0]) return false;
+  Lock l;
+  if (!g_cfg.mqttEnabled || !g_mqttConnected) return false;
+  if (g_pubCount >= PUB_Q_MAX) {
+    g_pubHead = (g_pubHead + 1) % PUB_Q_MAX;
+    g_pubCount--;
+  }
+  int slot = (g_pubHead + g_pubCount) % PUB_Q_MAX;
+  g_pubQ[slot].topic   = topic;
+  g_pubQ[slot].payload = payload ? payload : "";
+  g_pubQ[slot].retain  = retain;
+  g_pubCount++;
+  return true;
+}
+
+void integrationsResubscribeSmart() {
+  g_resubSmart = true;
+}
+
+void integrationsPushAlert(const char* title, const char* body, bool urgent) {
+  ensureMux();
+  Lock l;
+  g_alertTitle   = title ? title : "Уведомление";
+  g_alertBody    = body ? body : "";
+  g_alertUrgent  = urgent;
+  g_alertPending = true;
+}
+
+bool integrationsTakeAlert(String& title, String& body, bool& urgent) {
+  ensureMux();
+  Lock l;
+  if (!g_alertPending) return false;
+  g_alertPending = false;
+  title  = g_alertTitle;
+  body   = g_alertBody;
+  urgent = g_alertUrgent;
+  return true;
+}
+
+void integrationsExportJson(JsonObject out) {
+  IntegrationsConfig c = getIntegrationsConfig();
+  out["mqttEnabled"] = c.mqttEnabled;
+  out["mqttMode"] = c.mqttMode;
+  out["mqttHost"] = c.mqttHost;
+  out["mqttPort"] = c.mqttPort;
+  out["mqttUser"] = c.mqttUser;
+  out["mqttPass"] = c.mqttPass;
+  out["mqttBase"] = c.mqttBase;
+  out["mqttInterval"] = c.mqttInterval;
+  out["mqttHome"] = c.mqttHome;
+  out["mqttWeather"] = c.mqttWeather;
+  out["mqttStatus"] = c.mqttStatus;
+  out["nmEnabled"] = c.nmEnabled;
+  out["nmName"] = c.nmName;
+  out["nmHome"] = c.nmHome;
+  out["webPass"] = c.webPass;
+  out["mqttRxEnabled"] = c.mqttRxEnabled;
+  out["mqttRxTextTopic"] = c.mqttRxTextTopic;
+  out["mqttRxStaleMin"] = c.mqttRxStaleMin;
+  out["mainTempSrc"] = c.mainTempSrc;
+  out["mainHumSrc"] = c.mainHumSrc;
+  out["mainPresSrc"] = c.mainPresSrc;
+  out["mainPresUnit"] = c.mainPresUnit;
+  out["mqttRxLineOn"] = c.mqttRxLineOn;
+  out["mqttRxColor"] = c.mqttRxColor;
+  out["mqttRxSpeed"] = c.mqttRxSpeed;
+  JsonArray mq = out["mqttRx"].to<JsonArray>();
+  for (int i = 0; i < RX_ITEMS; i++) {
+    JsonObject o = mq.add<JsonObject>();
+    o["t"] = c.mqttRxTopic[i]; o["l"] = c.mqttRxLabel[i]; o["u"] = c.mqttRxUnit[i];
+  }
+  out["nmRxEnabled"] = c.nmRxEnabled;
+  out["nmApiKey"] = c.nmApiKey;
+  out["nmRxInterval"] = c.nmRxInterval;
+  out["nmRxStaleMin"] = c.nmRxStaleMin;
+  out["nmRxLineOn"] = c.nmRxLineOn;
+  out["nmRxColor"] = c.nmRxColor;
+  out["nmRxSpeed"] = c.nmRxSpeed;
+  JsonArray nm = out["nmRx"].to<JsonArray>();
+  for (int i = 0; i < RX_ITEMS; i++) {
+    JsonObject o = nm.add<JsonObject>();
+    o["id"] = c.nmRxId[i]; o["l"] = c.nmRxLabel[i]; o["u"] = c.nmRxUnit[i];
+  }
+}
+
+void integrationsImportJson(JsonObjectConst in) {
+  if (in.isNull()) return;
+  IntegrationsConfig c = getIntegrationsConfig();
+  if (!in["mqttEnabled"].isNull()) c.mqttEnabled = in["mqttEnabled"].as<bool>();
+  if (!in["mqttMode"].isNull()) c.mqttMode = in["mqttMode"].as<int>();
+  if (!in["mqttHost"].isNull()) c.mqttHost = in["mqttHost"] | "";
+  if (!in["mqttPort"].isNull()) c.mqttPort = in["mqttPort"].as<int>();
+  if (!in["mqttUser"].isNull()) c.mqttUser = in["mqttUser"] | "";
+  if (!in["mqttPass"].isNull()) c.mqttPass = in["mqttPass"] | "";
+  if (!in["mqttBase"].isNull()) c.mqttBase = in["mqttBase"] | "skycast";
+  if (!in["mqttInterval"].isNull()) c.mqttInterval = in["mqttInterval"].as<int>();
+  if (!in["mqttHome"].isNull()) c.mqttHome = in["mqttHome"].as<bool>();
+  if (!in["mqttWeather"].isNull()) c.mqttWeather = in["mqttWeather"].as<bool>();
+  if (!in["mqttStatus"].isNull()) c.mqttStatus = in["mqttStatus"].as<bool>();
+  if (!in["nmEnabled"].isNull()) c.nmEnabled = in["nmEnabled"].as<bool>();
+  if (!in["nmName"].isNull()) c.nmName = in["nmName"] | "SKYCAST";
+  if (!in["nmHome"].isNull()) c.nmHome = in["nmHome"].as<bool>();
+  if (!in["webPass"].isNull()) c.webPass = in["webPass"] | "";
+  if (!in["mqttRxEnabled"].isNull()) c.mqttRxEnabled = in["mqttRxEnabled"].as<bool>();
+  if (!in["mqttRxTextTopic"].isNull()) c.mqttRxTextTopic = in["mqttRxTextTopic"] | "";
+  if (!in["mqttRxStaleMin"].isNull()) c.mqttRxStaleMin = in["mqttRxStaleMin"].as<int>();
+  if (!in["mainTempSrc"].isNull()) c.mainTempSrc = in["mainTempSrc"].as<int>();
+  if (!in["mainHumSrc"].isNull()) c.mainHumSrc = in["mainHumSrc"].as<int>();
+  if (!in["mainPresSrc"].isNull()) c.mainPresSrc = in["mainPresSrc"].as<int>();
+  if (!in["mainPresUnit"].isNull()) c.mainPresUnit = in["mainPresUnit"].as<int>();
+  if (!in["mqttRxLineOn"].isNull()) c.mqttRxLineOn = in["mqttRxLineOn"].as<bool>();
+  if (!in["mqttRxColor"].isNull()) c.mqttRxColor = in["mqttRxColor"] | "#40C0FF";
+  if (!in["mqttRxSpeed"].isNull()) c.mqttRxSpeed = in["mqttRxSpeed"].as<int>();
+  JsonArrayConst mq = in["mqttRx"].as<JsonArrayConst>();
+  if (!mq.isNull()) {
+    int i = 0;
+    for (JsonObjectConst o : mq) {
+      if (i >= RX_ITEMS) break;
+      c.mqttRxTopic[i] = o["t"] | "";
+      c.mqttRxLabel[i] = o["l"] | "";
+      c.mqttRxUnit[i]  = o["u"] | "";
+      i++;
+    }
+  }
+  if (!in["nmRxEnabled"].isNull()) c.nmRxEnabled = in["nmRxEnabled"].as<bool>();
+  if (!in["nmApiKey"].isNull()) c.nmApiKey = in["nmApiKey"] | "";
+  if (!in["nmRxInterval"].isNull()) c.nmRxInterval = in["nmRxInterval"].as<int>();
+  if (!in["nmRxStaleMin"].isNull()) c.nmRxStaleMin = in["nmRxStaleMin"].as<int>();
+  if (!in["nmRxLineOn"].isNull()) c.nmRxLineOn = in["nmRxLineOn"].as<bool>();
+  if (!in["nmRxColor"].isNull()) c.nmRxColor = in["nmRxColor"] | "#80FF80";
+  if (!in["nmRxSpeed"].isNull()) c.nmRxSpeed = in["nmRxSpeed"].as<int>();
+  JsonArrayConst nm = in["nmRx"].as<JsonArrayConst>();
+  if (!nm.isNull()) {
+    int i = 0;
+    for (JsonObjectConst o : nm) {
+      if (i >= RX_ITEMS) break;
+      c.nmRxId[i]    = o["id"] | "";
+      c.nmRxLabel[i] = o["l"] | "";
+      c.nmRxUnit[i]  = o["u"] | "";
+      i++;
+    }
+  }
+  setIntegrationsConfig(c);
 }
 
 // ------------------------------------------------------------
@@ -411,20 +676,41 @@ void integrationsSetWeatherEx(float feels, int clouds, int windDeg, float tmin, 
 }
 
 void integrationsQueueCommand(int cmd, int arg) {
-  {
-    Lock l;
-    g_cmdPending = cmd;
-    g_cmdValue = arg;
-  }
+  ensureMux();
+  Lock l;
+  pushCmdLocked(cmd, arg);
 }
 
 int integrationsTakeCommand(int* arg) {
   ensureMux();
   Lock l;
-  int c = g_cmdPending;
-  g_cmdPending = IG_CMD_NONE;
-  if (arg) *arg = g_cmdValue;
-  return c;
+  if (g_cmdCount <= 0) {
+    if (arg) *arg = 0;
+    return IG_CMD_NONE;
+  }
+  CmdItem it = g_cmdQ[g_cmdHead];
+  g_cmdHead = (g_cmdHead + 1) % CMD_Q_MAX;
+  g_cmdCount--;
+  if (arg) *arg = it.val;
+  return it.cmd;
+}
+
+void integrationsQueueTouch(int x, int y) {
+  ensureMux();
+  Lock l;
+  g_touchX = constrain(x, 0, 799);
+  g_touchY = constrain(y, 0, 479);
+  g_touchPending = true;
+}
+
+bool integrationsTakeTouch(int& x, int& y) {
+  ensureMux();
+  Lock l;
+  if (!g_touchPending) return false;
+  g_touchPending = false;
+  x = g_touchX;
+  y = g_touchY;
+  return true;
 }
 
 void integrationsSetWeather(float tempC, float humPct, float pressHpa, float windMs) {
@@ -565,7 +851,7 @@ static void mqttPublishDiscovery(const IntegrationsConfig &c, const Snap &s, con
       if (d.unit[0]) payload += ",\"unit_of_meas\":\"" + String(d.unit) + "\"";
       if (d.cls[0]) payload += ",\"dev_cla\":\"" + String(d.cls) + "\"";
       if (d.group < 3 && d.unit[0]) payload += ",\"stat_cla\":\"measurement\"";
-      payload += ",\"dev\":{\"ids\":[\"skycast_" + mac + "\"],\"name\":\"SKYCAST\",\"mf\":\"DIY\",\"mdl\":\"Sunton ESP32-S3 7in\"}}";
+      payload += ",\"dev\":{\"ids\":[\"skycast_" + mac + "\"],\"name\":\"SKYCAST\",\"mf\":\"DIY\",\"mdl\":\"Sunton ESP32-S3 7in\",\"sw\":\"" FW_VERSION "\"}}";
     }
     // Пустое сообщение с retain удаляет сущность отключённой группы в Home Assistant
     g_mqtt.publish(topic.c_str(), (const uint8_t *)payload.c_str(), payload.length(), true);
@@ -576,7 +862,7 @@ static void mqttPublishDiscovery(const IntegrationsConfig &c, const Snap &s, con
 // Кнопки и число для Home Assistant: перезагрузка, смена экрана, яркость
 static void mqttPublishControls(const IntegrationsConfig &c, const String &base) {
   const String mac = macId();
-  const String dev = "\"dev\":{\"ids\":[\"skycast_" + mac + "\"],\"name\":\"SKYCAST\",\"mf\":\"DIY\",\"mdl\":\"Sunton ESP32-S3 7in\"}";
+  const String dev = "\"dev\":{\"ids\":[\"skycast_" + mac + "\"],\"name\":\"SKYCAST\",\"mf\":\"DIY\",\"mdl\":\"Sunton ESP32-S3 7in\",\"sw\":\"" FW_VERSION "\"}";
 
   String t1 = "homeassistant/button/skycast_" + mac + "/reboot/config";
   String p1 = "{\"name\":\"Перезагрузка\",\"uniq_id\":\"sky_" + mac + "_reboot\",\"ic\":\"mdi:restart\","
@@ -618,6 +904,12 @@ static void mqttPublishControls(const IntegrationsConfig &c, const String &base)
   String p8 = "{\"name\":\"Транспорт\",\"uniq_id\":\"sky_" + mac + "_busscreen\",\"ic\":\"mdi:bus-clock\","
               "\"cmd_t\":\"" + base + "/cmd/bus\"," + dev + "}";
   g_mqtt.publish(t8.c_str(), (const uint8_t*)p8.c_str(), p8.length(), true);
+  g_mqtt.loop();
+
+  String t9 = "homeassistant/button/skycast_" + mac + "/smart_screen/config";
+  String p9 = "{\"name\":\"Умный дом\",\"uniq_id\":\"sky_" + mac + "_smartscreen\",\"ic\":\"mdi:home-automation\","
+              "\"cmd_t\":\"" + base + "/cmd/smart\"," + dev + "}";
+  g_mqtt.publish(t9.c_str(), (const uint8_t*)p9.c_str(), p9.length(), true);
   g_mqtt.loop();
 
   String t3 = "homeassistant/number/skycast_" + mac + "/brightness/config";
@@ -841,6 +1133,23 @@ static void mqttTick(const IntegrationsConfig &c, const Snap &s, uint32_t ver) {
         }
         if (c.mqttRxTextTopic.length()) g_mqtt.subscribe(c.mqttRxTextTopic.c_str());
       }
+      for (int i = 0; i < smartBtnCount(); i++) {
+        String st = smartBtnStateTopic(i);
+        if (st.length()) g_mqtt.subscribe(st.c_str());
+      }
+      for (int i = 0; i < SMART_INFO_COUNT; i++) {
+        String it = smartInfoTopic(i);
+        if (it.length()) g_mqtt.subscribe(it.c_str());
+      }
+      g_mqtt.subscribe((base + "/media").c_str());
+      g_mqtt.subscribe((base + "/media/#").c_str());
+      g_mqtt.subscribe((base + "/air").c_str());
+      g_mqtt.subscribe((base + "/air/#").c_str());
+      g_mqtt.subscribe((base + "/todo").c_str());
+      g_mqtt.subscribe((base + "/todo/#").c_str());
+      v4CollectMqttTopics([](const char* tp, void*) { if (tp && tp[0]) g_mqtt.subscribe(tp); }, nullptr);
+      v4Log("MQTT", "Подключён к %s", host.c_str());
+      g_resubSmart = false;
       mqttSetState(true, "");
       lastPub = 0;
       backoff = 5000;
@@ -859,6 +1168,44 @@ static void mqttTick(const IntegrationsConfig &c, const Snap &s, uint32_t ver) {
   if (!g_mqtt.connected()) {
     mqttSetState(false, "связь потеряна, переподключаюсь");
     return;
+  }
+
+  if (g_resubSmart) {
+    g_resubSmart = false;
+    String base = mqttBaseOf(c);
+    for (int i = 0; i < smartBtnCount(); i++) {
+      String st = smartBtnStateTopic(i);
+      if (st.length()) g_mqtt.subscribe(st.c_str());
+    }
+    for (int i = 0; i < SMART_INFO_COUNT; i++) {
+      String it = smartInfoTopic(i);
+      if (it.length()) g_mqtt.subscribe(it.c_str());
+    }
+    g_mqtt.subscribe((base + "/media").c_str());
+    g_mqtt.subscribe((base + "/media/#").c_str());
+    g_mqtt.subscribe((base + "/air").c_str());
+    g_mqtt.subscribe((base + "/air/#").c_str());
+    g_mqtt.subscribe((base + "/todo").c_str());
+    g_mqtt.subscribe((base + "/todo/#").c_str());
+    v4CollectMqttTopics([](const char* tp, void*) { if (tp && tp[0]) g_mqtt.subscribe(tp); }, nullptr);
+  }
+
+  // Отправляем накопленные команды кнопок Умного дома
+  for (int k = 0; k < PUB_Q_MAX; k++) {
+    MqttPubItem item;
+    bool has = false;
+    {
+      Lock l;
+      if (g_pubCount > 0) {
+        item = g_pubQ[g_pubHead];
+        g_pubHead = (g_pubHead + 1) % PUB_Q_MAX;
+        g_pubCount--;
+        has = true;
+      }
+    }
+    if (!has) break;
+    g_mqtt.publish(item.topic.c_str(), item.payload.c_str(), item.retain);
+    g_mqtt.loop();
   }
 
   unsigned long iv = (unsigned long)max(10, c.mqttInterval) * 1000UL;
@@ -1451,7 +1798,7 @@ void integrationsRegisterWeb(AsyncWebServer &srv) {
   // ---- отправка ----
   srv.on("/settings/integrations", HTTP_GET, [](AsyncWebServerRequest *req) {
     if (!integrationsAuth(req)) return;
-    req->send(200, "text/html; charset=utf-8", buildIntegrationsPage(req->hasParam("ok") ? "Сохранено" : ""));
+    webSendPsram(req, 200, "text/html; charset=utf-8", buildIntegrationsPage(req->hasParam("ok") ? "Сохранено" : ""));
   });
   srv.on("/settings/integrations", HTTP_POST, [](AsyncWebServerRequest *req) {
     if (!integrationsAuth(req)) return;
@@ -1490,7 +1837,7 @@ void integrationsRegisterWeb(AsyncWebServer &srv) {
   // ---- приём ----
   srv.on("/settings/receive", HTTP_GET, [](AsyncWebServerRequest *req) {
     if (!integrationsAuth(req)) return;
-    req->send(200, "text/html; charset=utf-8", buildReceivePage());
+    webSendPsram(req, 200, "text/html; charset=utf-8", buildReceivePage());
   });
   srv.on("/settings/receive", HTTP_POST, [](AsyncWebServerRequest *req) {
     if (!integrationsAuth(req)) return;
@@ -1555,6 +1902,6 @@ static void integrationsTask(void *) {
 
 void startIntegrationsTask() {
   ensureMux();
-  xTaskCreatePinnedToCore(integrationsTask, "integr", 12288, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(integrationsTask, "integr", 6144, nullptr, 1, nullptr, 0);
   Serial.println("✅ Задача интеграций (MQTT/Народмон) запущена");
 }

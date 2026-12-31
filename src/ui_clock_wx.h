@@ -40,16 +40,20 @@ namespace ClockWxLayout {
   constexpr uint16_t COL_COLD  = 0x463F; // #42C4FF
   constexpr uint16_t COL_WARN  = 0xFE20; // #FFC400
   constexpr uint16_t COL_OR    = 0xFC65; // #FF8C28
-  constexpr uint16_t COL_DOT   = 0xF943; // красная точка внешнего датчика
+  constexpr uint16_t COL_DOT   = 0x3693; // изумрудная точка внешнего датчика (#34D399)
 }
 
 struct ClockWxExtra {
-  bool  hasHome  = false;
-  float homeTemp = 0.0f;
-  int   homeHum  = 0;
+  bool  hasHome    = false;
+  float homeTemp   = 0.0f;
+  int   homeHum    = 0;
 
-  bool  hasOut   = false; // температура с внешнего уличного датчика (Wi-Fi / MQTT)
-  float outTemp  = 0.0f;
+  bool  hasOut     = false; // температура с внешнего уличного датчика (Wi-Fi / MQTT)
+  float outTemp    = 0.0f;
+  bool  hasOutHum  = false;
+  int   outHum     = 0;
+  bool  hasOutPres = false;
+  int   outPresMm  = 0;
 };
 
 // Полная перерисовка экрана (рамка + все блоки)

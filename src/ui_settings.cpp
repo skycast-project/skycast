@@ -1,589 +1,647 @@
 #include "ui_settings.h"
+#include "ui_v3.h"
+#include "ui_style.h"
+#include "ui_fonts.h"
 #include "alarm.h"
 #include "chime.h"
 #include "settings.h"
 #include "icons.h"
-#include "ui.h"
+#include "integrations.h"
+#include "wsensors.h"
+#include "v4_data.h"
 #include "lgfx_crowpanel.h"
+#include <WiFi.h>
 #include <time.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 
-// ---------- цвета и шрифты ----------
-#define RGB16(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
-static const uint16_t C_BG   = 0x0000;
-static const uint16_t C_TEXT = RGB16(255, 255, 255);
-static const uint16_t C_DIM  = RGB16(170, 180, 196);
-static const uint16_t C_LINE = RGB16(58, 70, 88);
-static const uint16_t C_ACC  = RGB16(255, 196, 0);
-static const uint16_t C_BTN  = RGB16(44, 54, 70);
+// ============================================================================
+// SKYCAST v4.0.0 — Современное экранное меню настроек (800×480, PSRAM спрайт)
+// Левая боковая панель с 7 подписанными разделами, плавные шрифты ui_fonts,
+// дифф-вывод без мерцания, поддержка Красного ночного фильтра и удалённого тача,
+// встроенная калибровка давления по высоте и координатам через Open-Meteo!
+// ============================================================================
 
-#define F_J16 (&lgfx::fonts::lgfxJapanGothic_16)
-#define F_J20 (&lgfx::fonts::lgfxJapanGothic_20)
-#define F_J24 (&lgfx::fonts::lgfxJapanGothic_24)
-#define F_D24 (&lgfx::fonts::DejaVu24)
-#define F_D40 (&lgfx::fonts::DejaVu40)
+#define S_RGB16(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
-using lgfx::textdatum_t;
+static const uint16_t C_BG    = S_RGB16(6, 9, 16);
+static const uint16_t C_SIDE  = S_RGB16(11, 16, 28);
+static const uint16_t C_CARD  = S_RGB16(15, 22, 36);
+static const uint16_t C_BTN   = S_RGB16(24, 35, 56);
+static const uint16_t C_LINE  = S_RGB16(36, 48, 68);
+static const uint16_t C_TEXT  = S_RGB16(248, 250, 252);
+static const uint16_t C_DIM   = S_RGB16(148, 163, 184);
+static const uint16_t C_MUTE  = S_RGB16(96, 112, 136);
+static const uint16_t C_CYAN  = S_RGB16(56, 189, 248);
+static const uint16_t C_GOLD  = S_RGB16(251, 191, 36);
+static const uint16_t C_OK    = S_RGB16(52, 211, 153);
+static const uint16_t C_ERR   = S_RGB16(248, 113, 113);
+static const uint16_t C_PURP  = S_RGB16(168, 85, 247);
 
-// ---------- геометрия ----------
-static const int ROW_Y0 = 86, ROW_H = 48, BTN_H = 42;
-static const int X_MINUS = 470, BTN_W = 84, X_PLUS = 650;
-static const int X_VAL = 602;
-static const int NPAGES = 8;
-static const int TAB_X0 = 24, TAB_STEP = 96, TAB_W = 96, TAB_Y = 8, TAB_H = 50;
-static const int BACK_X = 640, BACK_Y = 420, BACK_W = 136, BACK_H = 50;   // Кнопка "Назад"
-static const int RST_X  = 576, RST_Y  = 420, RST_W  = 50,  RST_H  = 50;   // Кнопка перезагрузки в виде иконки (квадратная)
-static const int LN_Y0 = 80, LN_STEP = 112;
-static const uint32_t PALETTE[8] = {0xF0F4FA, 0xFACD5A, 0x78BEEB, 0x78DC8C, 0xFF9646, 0xFF6E64, 0xF082DC, 0xAA96FF};
-static const int PAD = 6;
-static const uint32_t IDLE_MS = 60000;
+static const int SIDE_W = 186;
+static const int HEAD_H = 56;
+static const int NPAGES = 7;
+static const uint32_t IDLE_MS = 90000UL;
 
-// ---------- описание настроек ----------
-enum Id {
-  ID_BR_DAY, ID_BR_NIGHT, ID_NIGHT_START, ID_NIGHT_END, ID_CLOCK_NIGHT, ID_INFO, ID_CLOCK_FONT, ID_CLOCK_LAYOUT,
-  ID_VOL_AL_D, ID_VOL_AL_N, ID_VOL_CH_D, ID_VOL_CH_N, ID_CHIME_D, ID_CHIME_N, ID_VOICE, ID_AUTOSTOP,
-  ID_DAYSEL, ID_AL_EN, ID_AL_H, ID_AL_M, ID_AL_TRACK, ID_TEST, ID_TEST_CHIME,
-  ID_LN_SPD0, ID_LN_SPD1, ID_LN_SPD2, ID_CLKCOL, ID_TXTFONT
-};
-enum Kind { K_STEP, K_TOGGLE, K_DAYSEL, K_ACTION, K_INFO, K_LINE, K_ICON, K_CLKCOL };
-enum Fmt  { FM_PCT, FM_INT, FM_TIME, FM_2D, FM_3D, FM_VOICE, FM_FONT, FM_LAYOUT, FM_TXTFONT };
-
-struct Ctl {
-  Id id; Kind kind; const char* label;
-  int vmin, vmax, step; Fmt fmt; bool wrap; int row;
+static const char* const PAGE_NAMES[NPAGES] = {
+  "Экран и вид",
+  "Часы и цвета",
+  "Давление",
+  "Звук и голос",
+  "Будильники",
+  "Строки/Иконки",
+  "Режимы v4"
 };
 
-static const Ctl PG_SCREEN[] = {
-  {ID_BR_DAY,      K_STEP, "Яркость днём",        5, 100, 5,  FM_PCT,  false, 0},
-  {ID_BR_NIGHT,    K_STEP, "Яркость ночью",       5, 100, 5,  FM_PCT,  false, 1},
-  {ID_NIGHT_START, K_STEP, "Ночь начинается",     0, 1410, 30, FM_TIME, true,  2},
-  {ID_NIGHT_END,   K_STEP, "Ночь заканчивается",  0, 1410, 30, FM_TIME, true,  3},
-  {ID_CLOCK_NIGHT, K_TOGGLE, "Ночью показывать часы", 0, 1,  1,  FM_INT,  false, 4},
-  {ID_CLOCK_FONT,  K_STEP, "Стиль цифр часов",    0, CLOCK_FONT_COUNT - 1, 1, FM_FONT, true, 5},
-  {ID_CLOCK_LAYOUT, K_STEP, "Раскладка часов",    0, CLOCK_LAYOUT_COUNT - 1, 1, FM_LAYOUT, true, 6},
-};
-static const Ctl PG_SOUND[] = {
-  {ID_VOL_AL_D, K_STEP,   "Громкость будильника, день",  0, 21, 1, FM_INT, false, 0},
-  {ID_VOL_AL_N, K_STEP,   "Громкость будильника, ночь",  0, 21, 1, FM_INT, false, 1},
-  {ID_AUTOSTOP, K_STEP,   "Автостоп будильника, мин",    1, 60, 1, FM_INT, false, 2},
-};
-static const Ctl PG_TIME[] = {
-  {ID_CHIME_D,    K_TOGGLE, "Озвучивать время днём",     0, 1,  1, FM_INT,   false, 0},
-  {ID_CHIME_N,    K_TOGGLE, "Озвучивать время ночью",    0, 1,  1, FM_INT,   false, 1},
-  {ID_VOL_CH_D,   K_STEP,   "Громкость, день",           0, 21, 1, FM_INT,   false, 2},
-  {ID_VOL_CH_N,   K_STEP,   "Громкость, ночь",           0, 21, 1, FM_INT,   false, 3},
-  {ID_VOICE,      K_STEP,   "Голос",                     0, 3,  1, FM_VOICE, true,  4},
-  {ID_TEST_CHIME, K_ACTION, "Проверить озвучку",         0, 0,  0, FM_INT,   false, 5},
-};
-static const Ctl PG_ALARM[] = {
-  {ID_DAYSEL,   K_DAYSEL, "",                         0, 0,   0, FM_INT, false, 0},
-  {ID_AL_EN,    K_TOGGLE, "Включён в этот день",      0, 1,   1, FM_INT, false, 1},
-  {ID_AL_H,     K_STEP,   "Часы",                     0, 23,  1, FM_2D,  true,  2},
-  {ID_AL_M,     K_STEP,   "Минуты",                   0, 59,  1, FM_2D,  true,  3},
-  {ID_AL_TRACK, K_STEP,   "Номер мелодии (/alarms/NNN.mp3)", 1, 999, 1, FM_3D, true, 4},
-  {ID_TEST,     K_ACTION, "Проверить звук",           0, 0,   0, FM_INT, false, 5},
+static const char* const DAY_NAMES[7]   = {"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"};
+static const char* const VOICE_NAMES[4] = {"Женский", "Мужской", "Куранты", "Камин"};
+static const uint32_t PALETTE[8] = {
+  0xF0F4FA, 0xFACD5A, 0x78BEEB, 0x78DC8C, 0xFF9646, 0xFF6E64, 0xF082DC, 0xAA96FF
 };
 
-static const Ctl PG_LINES[] = {
-  {ID_LN_SPD0, K_LINE, "", 1, 10, 1, FM_INT, false, 0},
-  {ID_LN_SPD1, K_LINE, "", 1, 10, 1, FM_INT, false, 1},
-  {ID_LN_SPD2, K_LINE, "", 1, 10, 1, FM_INT, false, 2},
-};
+static int      s_page       = 0;
+static int      s_selDay     = 0;   // 0=Пн .. 6=Вс
+static int      s_subClk     = 0;   // 0=параметры часов, 1=цвета часов
+static int      s_subLn      = 0;   // 0=бегущая строка, 1=иконки погоды
+static bool     s_wasDown    = true;
+static bool     s_closeReq   = false;
+static uint32_t s_lastActMs  = 0;
+static uint32_t s_rebootArm  = 0;
+static uint32_t s_lastV4Ver  = 0;
+static int      s_lastMin    = -1;
+static bool     s_lastAlTest = false;
+static bool     s_lastChTest = false;
 
-// Вкладка «Иконки»: одна строка - один набор, c.row = номер набора (см. icons.h)
-static const Ctl PG_ICONS[] = {
-  {ID_INFO, K_ICON, "", 0, 0, 0, FM_INT, false, 0},
-  {ID_INFO, K_ICON, "", 0, 0, 0, FM_INT, false, 1},
-  {ID_INFO, K_ICON, "", 0, 0, 0, FM_INT, false, 2},
-  {ID_INFO, K_ICON, "", 0, 0, 0, FM_INT, false, 3},
-};
-static_assert(sizeof(PG_ICONS) / sizeof(Ctl) == ICON_STYLE_COUNT, "PG_ICONS должен совпадать с ICON_STYLE_COUNT");
-
-// Вкладка «Часы»: цвета цифр, даты, дня недели, месяца и секунд (палитра ниже)
-// Вкладка «Шрифт»: шрифт бегущей строки
-static const Ctl PG_TEXTFONT[] = {
-  {ID_TXTFONT, K_STEP, "Шрифт текста", 0, TEXT_FONT_COUNT - 1, 1, FM_TXTFONT, true, 0},
-};
-static const Ctl PG_CLOCKCOL[] = {
-  {ID_CLKCOL, K_CLKCOL, "Цифры часов",  0, 7, 1, FM_INT, false, 0},
-  {ID_CLKCOL, K_CLKCOL, "Дата (число)", 0, 7, 1, FM_INT, false, 1},
-  {ID_CLKCOL, K_CLKCOL, "День недели",  0, 7, 1, FM_INT, false, 2},
-  {ID_CLKCOL, K_CLKCOL, "Месяц",        0, 7, 1, FM_INT, false, 3},
-  {ID_CLKCOL, K_CLKCOL, "Секунды",      0, 7, 1, FM_INT, false, 4},
-};
-
-// Какой цвет правит строка вкладки «Часы»
-static uint32_t& clockColorSlot(int row) {
-  switch (row) {
-    case 1:  return g_dateColor;
-    case 2:  return g_weekdayColor;
-    case 3:  return g_monthColor;
-    case 4:  return g_secColor;
-    default: return g_clockColor;
-  }
-}
-
-struct Page { const char* title; const Ctl* c; int n; };
-static const Page PAGES[] = {
-  {"Экран",      PG_SCREEN, (int)(sizeof(PG_SCREEN) / sizeof(Ctl))},
-  {"Звук",       PG_SOUND,  (int)(sizeof(PG_SOUND) / sizeof(Ctl))},
-  {"Время",      PG_TIME,   (int)(sizeof(PG_TIME) / sizeof(Ctl))},
-  {"Будильник",  PG_ALARM,  (int)(sizeof(PG_ALARM) / sizeof(Ctl))},
-  {"Строки",     PG_LINES,  (int)(sizeof(PG_LINES) / sizeof(Ctl))},
-  {"Иконки",     PG_ICONS,  (int)(sizeof(PG_ICONS) / sizeof(Ctl))},
-  {"Часы",       PG_CLOCKCOL, (int)(sizeof(PG_CLOCKCOL) / sizeof(Ctl))},
-  {"Шрифт",      PG_TEXTFONT, (int)(sizeof(PG_TEXTFONT) / sizeof(Ctl))},
-};
-static const char* DAY_NAMES[] = {"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"};
-static const char* VOICE_NAMES[] = {"Женский", "Мужской", "Куранты", "Камин"};
-
-static int      pageIdx = 0;
-static int      selDay = 0;
-static bool     wasDown = true;
-static bool     closeReq = false;
-static uint32_t lastActivity = 0;
-static int      heldCtl = -1, heldDir = 0;
-static uint32_t nextRepeat = 0;
+// Автоповтор при удержании кнопок -/+
+static int      s_holdPage   = -1;
+static int      s_holdRow    = -1;
+static int      s_holdDir    = 0;
+static uint32_t s_nextRepMs  = 0;
 
 static int wdayOf(int uiDay) { return (uiDay + 1) % 7; }
+static uint16_t rgb24(uint32_t c) { return S_RGB16((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF); }
 
-static int getVal(Id id) {
-  int wd = wdayOf(selDay);
-  switch (id) {
-    case ID_BR_DAY:      return g_set.brDay;
-    case ID_BR_NIGHT:    return g_set.brNight;
-    case ID_NIGHT_START: return g_set.nightStart;
-    case ID_NIGHT_END:   return g_set.nightEnd;
-    case ID_CLOCK_NIGHT: return g_set.clockAtNight;
-    case ID_CLOCK_FONT:  return g_clockFont;
-    case ID_CLOCK_LAYOUT: return g_clockLayout;
-    case ID_TXTFONT:     return g_textFont;
-    case ID_VOL_AL_D:    return g_set.volAlarmDay;
-    case ID_VOL_AL_N:    return g_set.volAlarmNight;
-    case ID_VOL_CH_D:    return g_set.volChimeDay;
-    case ID_VOL_CH_N:    return g_set.volChimeNight;
-    case ID_CHIME_D:     return g_set.chimeDay;
-    case ID_CHIME_N:     return g_set.chimeNight;
-    case ID_VOICE:       return g_set.chimeVoice;
-    case ID_AUTOSTOP:    return g_set.alarmAutoStopMin;
-    case ID_AL_EN:       return g_set.alarmEn[wd];
-    case ID_AL_H:        return g_set.alarmH[wd];
-    case ID_AL_M:        return g_set.alarmM[wd];
-    case ID_AL_TRACK:    return g_set.alarmTrack[wd];
-    case ID_LN_SPD0:     return g_set.line[0].speed;
-    case ID_LN_SPD1:     return g_set.line[1].speed;
-    case ID_LN_SPD2:     return g_set.line[2].speed;
-    default:             return 0;
-  }
+// ---------- общие UI-элементы в спрайте ----------
+static void drawPillBtn(int x, int y, int w, int h, const char* lbl, bool active, uint16_t acc = C_CYAN) {
+  g_v3Spr.fillRoundRect(x, y, w, h, 10, active ? acc : C_BTN);
+  g_v3Spr.drawRoundRect(x, y, w, h, 10, active ? acc : C_LINE);
+  sfDrawFit(g_v3Spr, lbl, x + w / 2, y + h / 2, w - 10, active ? C_BG : C_TEXT, SF_MC, SF15, SF15, SF12);
 }
 
-static void setVal(Id id, int v) {
-  int wd = wdayOf(selDay);
-  switch (id) {
-    case ID_BR_DAY:      g_set.brDay = v;        brightnessSetPercent(v); break;
-    case ID_BR_NIGHT:    g_set.brNight = v;      brightnessSetPercent(v); break;
-    case ID_NIGHT_START: g_set.nightStart = v;   break;
-    case ID_NIGHT_END:   g_set.nightEnd = v;     break;
-    case ID_CLOCK_NIGHT: g_set.clockAtNight = v != 0; break;
-    case ID_CLOCK_FONT:  g_clockFont = (uint8_t)v; break;
-    case ID_CLOCK_LAYOUT: g_clockLayout = (uint8_t)v; break;
-    case ID_TXTFONT:     g_textFont = (uint8_t)v; break;
-    case ID_VOL_AL_D:    g_set.volAlarmDay = v;  break;
-    case ID_VOL_AL_N:    g_set.volAlarmNight = v; break;
-    case ID_VOL_CH_D:    g_set.volChimeDay = v;  break;
-    case ID_VOL_CH_N:    g_set.volChimeNight = v; break;
-    case ID_CHIME_D:     g_set.chimeDay = v != 0;  break;
-    case ID_CHIME_N:     g_set.chimeNight = v != 0; break;
-    case ID_VOICE:       g_set.chimeVoice = v;   break;
-    case ID_AUTOSTOP:    g_set.alarmAutoStopMin = v; break;
-    case ID_AL_EN:       g_set.alarmEn[wd] = v != 0; break;
-    case ID_AL_H:        g_set.alarmH[wd] = v;   break;
-    case ID_AL_M:        g_set.alarmM[wd] = v;   break;
-    case ID_AL_TRACK:    g_set.alarmTrack[wd] = v; break;
-    case ID_LN_SPD0:     g_set.line[0].speed = v; break;
-    case ID_LN_SPD1:     g_set.line[1].speed = v; break;
-    case ID_LN_SPD2:     g_set.line[2].speed = v; break;
-    default: break;
-  }
+static void drawStepRow(int y, const char* label, const char* val, int rh = 46) {
+  uiStyleCard(g_v3Spr, SIDE_W + 14, y, 586, rh, 12);
+  sfDrawFit(g_v3Spr, label, SIDE_W + 28, y + rh / 2, 276, C_TEXT, SF_ML, SF15, SF15, SF12);
+  // Кнопка "-" (x=508..558)
+  uiStyleBtn(g_v3Spr, 508, y + 4, 50, rh - 8, 10, false, C_CYAN);
+  sfDraw(g_v3Spr, SF26, "-", 533, y + rh / 2 - 1, C_CYAN, SF_MC);
+  // Значение (x=560..730)
+  sfDrawFit(g_v3Spr, val, 645, y + rh / 2, 168, C_GOLD, SF_MC, SF15, SF15, SF12);
+  // Кнопка "+" (x=734..784)
+  uiStyleBtn(g_v3Spr, 734, y + 4, 50, rh - 8, 10, false, C_CYAN);
+  sfDraw(g_v3Spr, SF26, "+", 759, y + rh / 2 - 1, C_CYAN, SF_MC);
 }
 
-static void formatVal(const Ctl& c, char* out, size_t n) {
-  int v = getVal(c.id);
-  switch (c.fmt) {
-    case FM_PCT:  snprintf(out, n, "%d %%", v); break;
-    case FM_TIME: snprintf(out, n, "%02d:%02d", v / 60, v % 60); break;
-    case FM_2D:   snprintf(out, n, "%02d", v); break;
-    case FM_3D:   snprintf(out, n, "%03d", v); break;
-    case FM_VOICE: snprintf(out, n, "%s", VOICE_NAMES[v < 4 ? v : 0]); break;
-    case FM_FONT:  snprintf(out, n, "%s", CLOCK_FONT_NAMES[v < CLOCK_FONT_COUNT ? v : 0]); break;
-    case FM_LAYOUT: snprintf(out, n, "%s", CLOCK_LAYOUT_NAMES[v < CLOCK_LAYOUT_COUNT ? v : 0]); break;
-    case FM_TXTFONT: snprintf(out, n, "%s", TEXT_FONT_NAMES[v < TEXT_FONT_COUNT ? v : 0]); break;
-    default:      snprintf(out, n, "%d", v); break;
-  }
+static void drawToggleRow(int y, const char* label, bool on, uint16_t acc = C_OK, int rh = 46) {
+  uiStyleCard(g_v3Spr, SIDE_W + 14, y, 586, rh, 12, on ? acc : 0);
+  sfDrawFit(g_v3Spr, label, SIDE_W + 28, y + rh / 2, 420, C_TEXT, SF_ML, SF15, SF15, SF12);
+  // Современный свитч-пилюля (x=686..782)
+  uiStyleBtn(g_v3Spr, 686, y + 6, 96, rh - 12, 16, on, acc);
+  sfDraw(g_v3Spr, SF15, on ? "ВКЛ" : "ВЫКЛ", 734, y + rh / 2, on ? C_BG : C_DIM, SF_MC);
 }
 
-static void txt(const char* s, int x, int y, const lgfx::IFont* f, uint16_t fg, uint16_t bg, textdatum_t d) {
-  gfx.setFont(f);
-  gfx.setTextColor(fg, bg);
-  gfx.setTextDatum(d);
-  gfx.drawString(s, x, y);
+static void drawSubTabs(const char* t0, const char* t1, int active) {
+  drawPillBtn(SIDE_W + 14,  66, 286, 34, t0, active == 0, C_CYAN);
+  drawPillBtn(SIDE_W + 314, 66, 286, 34, t1, active == 1, C_CYAN);
 }
 
-static void fit(const char* s, int x, int y, int maxW, uint16_t fg, uint16_t bg, textdatum_t d) {
-  const lgfx::IFont* fs[] = {F_J24, F_J20, F_J16};
-  const lgfx::IFont* use = fs[2];
-  for (int i = 0; i < 3; i++) {
-    gfx.setFont(fs[i]);
-    if (gfx.textWidth(s) <= maxW) { use = fs[i]; break; }
-  }
-  txt(s, x, y, use, fg, bg, d);
+// ---------- отрисовка каждой страницы ----------
+static void drawPageScreen() {
+  char b[36];
+  snprintf(b, sizeof(b), "%d%%", g_set.brDay);
+  drawStepRow(62,  "Яркость днём", b, 44);
+  snprintf(b, sizeof(b), "%d%%", g_set.brNight);
+  drawStepRow(112, "Яркость ночью", b, 44);
+  snprintf(b, sizeof(b), "%02d:%02d", g_set.nightStart / 60, g_set.nightStart % 60);
+  drawStepRow(162, "Ночь начинается", b, 44);
+  snprintf(b, sizeof(b), "%02d:%02d", g_set.nightEnd / 60, g_set.nightEnd % 60);
+  drawStepRow(212, "Ночь заканчивается", b, 44);
+  drawToggleRow(262, "Плавная яркость день / ночь", g_smoothNightBr, C_OK, 44);
+  drawStepRow(312, "Стиль экрана погоды", WEATHER_THEME_NAMES[g_weatherTheme < WEATHER_THEME_COUNT ? g_weatherTheme : 0], 44);
+  drawStepRow(362, "Стиль остальных экранов", UI_THEME_NAMES[g_uiTheme < UI_THEME_COUNT ? g_uiTheme : 0], 44);
+  if (g_autoCarouselSec == 0) strlcpy(b, "Выкл", sizeof(b));
+  else snprintf(b, sizeof(b), "%u сек", (unsigned)g_autoCarouselSec);
+  drawStepRow(412, "Автосмена экранов", b, 44);
 }
 
-static int rowY(int row) { return ROW_Y0 + row * ROW_H; }
-// Строки вкладки «Иконки»: высота 84 px, чтобы под строкой поместился предпросмотр 110x64
-static int iconRowY(int i) { return 78 + i * 84; }
-
-static void drawButton(int x, int y, int w, int h, const char* label, bool big, bool on, uint16_t offText = C_TEXT, uint16_t customBg = 0) {
-  uint16_t bg = customBg ? customBg : (on ? C_ACC : C_BTN);
-  uint16_t fg = on ? C_BG : offText;
-  gfx.fillRoundRect(x, y, w, h, h / 2, bg);
-  if (big) txt(label, x + w / 2, y + h / 2, F_D40, fg, bg, textdatum_t::middle_center);
-  else     fit(label, x + w / 2, y + h / 2, w - 8, fg, bg, textdatum_t::middle_center);
-}
-
-// Отрисовка векторной иконки перезагрузки (стрелка по кругу)
-static void drawRebootIcon(int x, int y, int w, int h, uint16_t col) {
-  int cx = x + w / 2;
-  int cy = y + h / 2;
-  int r = 12;
-
-  // Дуга окружности (стрелка)
-  for (int a = 30; a < 330; a += 15) {
-    float rad = a * 0.0174533f;
-    int px = cx + (int)lroundf(cosf(rad) * r);
-    int py = cy + (int)lroundf(sinf(rad) * r);
-    gfx.fillCircle(px, py, 2, col);
-  }
-
-  // Наконечник стрелки в верхней правой части
-  gfx.fillTriangle(cx + r, cy - 6, cx + r + 6, cy - 2, cx + r - 2, cy + 4, col);
-}
-
-static int lineY(int i) { return LN_Y0 + i * LN_STEP; }
-static uint16_t rgb16(uint32_t c) { return RGB16((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF); }
-
-static void drawTabIcon(int idx, int cx, int cy, uint16_t fg, uint16_t bg) {
-  switch (idx) {
-    case 0: {
-      gfx.fillCircle(cx, cy, 7, fg);
-      for (int i = 0; i < 8; i++) {
-        float a = i * 0.785398f;
-        int x1 = cx + (int)lroundf(cosf(a) * 11);
-        int y1 = cy + (int)lroundf(sinf(a) * 11);
-        int x2 = cx + (int)lroundf(cosf(a) * 15);
-        int y2 = cy + (int)lroundf(sinf(a) * 15);
-        gfx.drawLine(x1, y1, x2, y2, fg);
-      }
-      break;
-    }
-    case 1: {
-      int sx = cx - 4;
-      gfx.fillRect(sx - 10, cy - 5, 6, 10, fg);
-      gfx.fillTriangle(sx - 4, cy - 5, sx + 5, cy - 13, sx + 5, cy + 13, fg);
-      gfx.fillTriangle(sx - 4, cy - 5, sx - 4, cy + 5, sx + 5, cy + 13, fg);
-      for (int k = 0; k < 2; k++) {
-        gfx.fillRoundRect(sx + 10 + k * 6, cy - 5 - k * 4, 3, 10 + k * 8, 1, fg);
-      }
-      break;
-    }
-    case 2: {
-      gfx.fillCircle(cx, cy, 15, fg);
-      gfx.fillCircle(cx, cy, 12, bg);
-      gfx.fillRect(cx - 1, cy - 9, 3, 10, fg);
-      gfx.fillRect(cx, cy - 1, 8, 3, fg);
-      break;
-    }
-    case 3: {
-      gfx.fillCircle(cx - 10, cy - 11, 5, fg);
-      gfx.fillCircle(cx + 10, cy - 11, 5, fg);
-      gfx.fillCircle(cx, cy + 2, 13, fg);
-      gfx.fillCircle(cx, cy + 2, 10, bg);
-      gfx.fillRect(cx - 1, cy - 5, 3, 8, fg);
-      gfx.fillRect(cx, cy + 1, 6, 3, fg);
-      break;
-    }
-    case 4: {
-      for (int r = -1; r <= 1; r++) {
-        int ry = cy + r * 8;
-        gfx.fillCircle(cx - 14, ry, 2, fg);
-        gfx.fillRoundRect(cx - 8, ry - 2, 24, 4, 2, fg);
-      }
-      break;
-    }
-    case 5: {   // иконки: рамка картинки с солнцем
-      gfx.drawRoundRect(cx - 17, cy - 12, 34, 24, 4, fg);
-      gfx.fillCircle(cx - 8, cy - 4, 4, fg);
-      gfx.fillTriangle(cx - 17, cy + 12, cx - 5, cy + 12, cx - 17, cy + 1, fg);
-      break;
-    }
-    case 7: {   // шрифт: буква А
-      gfx.fillTriangle(cx - 13, cy + 13, cx + 13, cy + 13, cx, cy - 13, fg);
-      gfx.fillTriangle(cx - 7, cy + 13, cx + 7, cy + 13, cx, cy - 3, bg);
-      gfx.fillRect(cx - 9, cy + 5, 18, 3, fg);
-      break;
-    }
-    case 6: {   // часы: палитра
-      gfx.drawCircle(cx, cy, 15, fg);
-      gfx.drawCircle(cx, cy, 14, fg);
-      gfx.fillCircle(cx - 5, cy - 5, 3, fg);
-      gfx.fillCircle(cx + 5, cy - 4, 3, fg);
-      gfx.fillCircle(cx - 1, cy + 6, 3, fg);
-      break;
-    }
-  }
-}
-
-static void drawCtl(const Ctl& c) {
-  int y = (c.kind == K_LINE) ? lineY(c.row) : (c.kind == K_ICON ? iconRowY(c.row) : rowY(c.row));
-  int clearH = (c.kind == K_LINE) ? 102 : (c.kind == K_ICON ? 80 : BTN_H + 8);
-  gfx.fillRect(0, y - 4, 800, clearH, C_BG);
-
-  switch (c.kind) {
-    case K_STEP: {
-      fit(c.label, 24, y + BTN_H / 2, X_MINUS - 40, C_TEXT, C_BG, textdatum_t::middle_left);
-      drawButton(X_MINUS, y, BTN_W, BTN_H, "-", true, false);
-      char v[16];
-      formatVal(c, v, sizeof(v));
-      if (c.fmt == FM_VOICE || c.fmt == FM_FONT || c.fmt == FM_LAYOUT || c.fmt == FM_TXTFONT) fit(v, X_VAL, y + BTN_H / 2, 92, C_ACC, C_BG, textdatum_t::middle_center);
-      else                   txt(v, X_VAL, y + BTN_H / 2, F_D24, C_ACC, C_BG, textdatum_t::middle_center);
-      drawButton(X_PLUS, y, BTN_W, BTN_H, "+", true, false);
-      break;
-    }
-    case K_TOGGLE: {
-      fit(c.label, 24, y + BTN_H / 2, X_MINUS - 40, C_TEXT, C_BG, textdatum_t::middle_left);
-      bool on = getVal(c.id) != 0;
-      drawButton(X_MINUS, y, X_PLUS + BTN_W - X_MINUS, BTN_H, on ? "ВКЛ" : "ВЫКЛ", false, on);
-      break;
-    }
-    case K_DAYSEL: {
-      for (int i = 0; i < 7; i++) {
-        bool sel = (i == selDay);
-        bool en = g_set.alarmEn[wdayOf(i)];
-        drawButton(24 + i * 108, y, 98, BTN_H, DAY_NAMES[i], false, sel, en ? C_ACC : C_DIM);
-      }
-      break;
-    }
-    case K_ACTION: {
-      fit(c.label, 24, y + BTN_H / 2, X_MINUS - 40, C_TEXT, C_BG, textdatum_t::middle_left);
-      bool playing = (c.id == ID_TEST_CHIME) ? chimeTestActive() : alarmTestActive();
-      drawButton(X_MINUS, y, X_PLUS + BTN_W - X_MINUS, BTN_H, playing ? "СТОП" : "ИГРАТЬ", false, playing);
-      break;
-    }
-    case K_LINE: {
-      const LineCfg& L = g_set.line[c.row];
-      fit(CLOCK_LINE_NAMES[c.row], 24, y + BTN_H / 2, 150, C_TEXT, C_BG, textdatum_t::middle_left);
-      drawButton(190, y, 96, BTN_H, L.en ? "ВКЛ" : "ВЫКЛ", false, L.en);
-      drawButton(330, y, 76, BTN_H, "-", true, false);
-      char v[8];
-      snprintf(v, sizeof(v), "%d", L.speed);
-      txt(v, 447, y + BTN_H / 2, F_D24, C_ACC, C_BG, textdatum_t::middle_center);
-      drawButton(498, y, 76, BTN_H, "+", true, false);
-      txt("скорость", 590, y + BTN_H / 2, F_J16, C_DIM, C_BG, textdatum_t::middle_left);
+static void drawPageClock() {
+  drawSubTabs("Вид и раскладка", "Цвета часов", s_subClk);
+  if (s_subClk == 0) {
+    drawToggleRow(112, "Ночью показывать часы", g_set.clockAtNight);
+    drawStepRow(168, "Раскладка часов", CLOCK_LAYOUT_NAMES[g_clockLayout < CLOCK_LAYOUT_COUNT ? g_clockLayout : 0]);
+    drawStepRow(224, "Стиль цифр часов", CLOCK_FONT_NAMES[g_clockFont < CLOCK_FONT_COUNT ? g_clockFont : 0]);
+    drawStepRow(280, "Шрифт бегущей строки", TEXT_FONT_NAMES[g_textFont < TEXT_FONT_COUNT ? g_textFont : 0]);
+    g_v3Spr.fillRoundRect(SIDE_W + 14, 344, 586, 98, 14, C_CARD);
+    g_v3Spr.drawRoundRect(SIDE_W + 14, 344, 586, 98, 14, C_LINE);
+    sfDraw(g_v3Spr, SF15, "Новые раскладки v4:", SIDE_W + 28, 368, C_GOLD, SF_ML);
+    sfDraw(g_v3Spr, SF12, "• 5 · Никси ИН-14 — ламповые газоразрядные часы с секундами", SIDE_W + 28, 396, C_DIM, SF_ML);
+    sfDraw(g_v3Spr, SF12, "• 6 · Словами — русская матрица времени (стиль QLOCKTWO)", SIDE_W + 28, 420, C_DIM, SF_ML);
+  } else {
+    static const char* const CL_NM[5] = {"Цифры часов", "Число (дата)", "День недели", "Месяц", "Секунды"};
+    uint32_t vals[5] = {g_clockColor, g_dateColor, g_weekdayColor, g_monthColor, g_secColor};
+    for (int r = 0; r < 5; r++) {
+      int y = 112 + r * 66;
+      g_v3Spr.fillRoundRect(SIDE_W + 14, y, 586, 56, 12, C_CARD);
+      g_v3Spr.drawRoundRect(SIDE_W + 14, y, 586, 56, 12, C_LINE);
+      sfDraw(g_v3Spr, SF15, CL_NM[r], SIDE_W + 26, y + 28, C_TEXT, SF_ML);
       for (int k = 0; k < 8; k++) {
-        int sx = 24 + k * 92;
-        gfx.fillRoundRect(sx, y + 56, 84, 38, 19, rgb16(PALETTE[k]));
-        if (L.rgb == PALETTE[k]) gfx.drawRoundRect(sx - 3, y + 53, 90, 44, 22, C_TEXT);
+        int cx = 362 + k * 54;
+        g_v3Spr.fillCircle(cx, y + 28, 18, rgb24(PALETTE[k]));
+        if ((vals[r] & 0xFFFFFF) == PALETTE[k]) {
+          g_v3Spr.drawCircle(cx, y + 28, 22, C_TEXT);
+          g_v3Spr.drawCircle(cx, y + 28, 21, C_TEXT);
+        }
       }
-      break;
     }
-    case K_ICON: {
-      const int i = c.row;
-      const bool sel = (g_iconStyle == i);
-      if (sel) gfx.drawRoundRect(16, y - 6, 768, 76, 38, C_ACC);
-      const tImage* im = iconByStyle((uint8_t)i, "02d");
-      if (im) uiPreviewIcon(im, 34, y + 3, "02d", (uint8_t)i);
-      fit(ICON_STYLE_NAMES[i], 168, y + 32, 420, sel ? C_ACC : C_TEXT, C_BG, textdatum_t::middle_left);
-      gfx.fillCircle(742, y + 32, 14, sel ? C_ACC : C_BTN);
-      if (sel) gfx.fillCircle(742, y + 32, 6, C_BG);
-      break;
-    }
-    case K_CLKCOL: {
-      fit(c.label, 24, y + BTN_H / 2, 240, C_TEXT, C_BG, textdatum_t::middle_left);
-      const uint32_t cur = clockColorSlot(c.row) & 0xFFFFFF;
-      for (int k = 0; k < 8; k++) {
-        int sx = 280 + k * 62;
-        gfx.fillRoundRect(sx, y + 9, 56, 30, 15, rgb16(PALETTE[k]));
-        if (cur == PALETTE[k]) gfx.drawRect(sx - 2, y + 7, 60, 34, C_TEXT);
-      }
-      break;
-    }
-    case K_INFO: break;
   }
 }
 
-static void drawPage() {
-  gfx.fillScreen(C_BG);
+static void drawPagePressure() {
+  V4PresCal pc; v4PresGet(pc);
+  float rawHpa = NAN;
+  bool hasRaw = wsensorsRawPressureHpa(rawHpa);
+  float corrHpa = hasRaw ? v4PresAdjustHpa(rawHpa) : NAN;
+
+  // Информационная карточка статуса (y=66..196)
+  uiStyleCard(g_v3Spr, SIDE_W + 14, 66, 586, 132, 14, pc.mode > 0 ? C_CYAN : 0);
+
+  char ln[160];
+  snprintf(ln, sizeof(ln), "Координаты: %.4f, %.4f  (%s)", (double)g_set.lat, (double)g_set.lon, g_set.city);
+  sfDrawFit(g_v3Spr, ln, SIDE_W + 28, 86, 558, C_CYAN, SF_ML, SF15, SF15, SF12);
+
+  if (isfinite(pc.elevM)) {
+    snprintf(ln, sizeof(ln), "Высота (интернет): %.0f м  + этаж %+d м = %.0f м",
+             (double)pc.elevM, (int)pc.floorM, (double)(pc.elevM + pc.floorM));
+  } else {
+    snprintf(ln, sizeof(ln), "Высота: не получена (нажмите кнопку ниже)");
+  }
+  sfDrawFit(g_v3Spr, ln, SIDE_W + 28, 114, 558, C_TEXT, SF_ML, SF15, SF12, SF12);
+
+  if (isfinite(pc.inetMslHpa)) {
+    snprintf(ln, sizeof(ln), "Эталон (море): %.1f мм  •  Поверхность: %.1f мм",
+             (double)(pc.inetMslHpa * 0.750062f),
+             isfinite(pc.inetSurfHpa) ? (double)(pc.inetSurfHpa * 0.750062f) : 0.0);
+  } else {
+    strlcpy(ln, "Эталон Open-Meteo: ожидает запроса", sizeof(ln));
+  }
+  sfDrawFit(g_v3Spr, ln, SIDE_W + 28, 142, 558, C_GOLD, SF_ML, SF15, SF12, SF12);
+
+  if (hasRaw) {
+    snprintf(ln, sizeof(ln), "Датчик: %.1f мм -> с поправкой %.1f мм (%+.1f мм)",
+             (double)(rawHpa * 0.750062f), (double)(corrHpa * 0.750062f),
+             (double)((corrHpa - rawHpa) * 0.750062f));
+  } else {
+    snprintf(ln, sizeof(ln), "Поправка: %+.1f мм  •  Wi-Fi датчик давления не найден",
+             (double)v4PresExpectedDeltaMm(1000.0f));
+  }
+  sfDrawFit(g_v3Spr, ln, SIDE_W + 28, 172, 558, hasRaw ? C_OK : C_DIM, SF_ML, SF15, SF12, SF12);
+
+  // 3 режима корректировки (y=210..256)
+  static const char* const MODES[3] = {"Выкл", "По высоте (море)", "Эталон (интернет)"};
+  for (int m = 0; m < 3; m++) {
+    drawPillBtn(SIDE_W + 14 + m * 198, 210, 190, 44, MODES[m], pc.mode == m, m == 0 ? C_DIM : C_CYAN);
+  }
+
+  // Настройки этажа и ручной тонкой поправки (y=268, y=324)
+  char fb[40];
+  int flNum = pc.floorM / 3;
+  if (pc.floorM != 0) snprintf(fb, sizeof(fb), "%+d м (~%d эт)", (int)pc.floorM, flNum);
+  else                strlcpy(fb, "0 м (земля)", sizeof(fb));
+  drawStepRow(268, "Поправка высоты / этаж", fb);
+
+  snprintf(fb, sizeof(fb), "%+.1f мм", (double)pc.manualMm);
+  drawStepRow(324, "Ручная тонкая поправка", fb);
+
+  // Большая кнопка «Калибровать через интернет сейчас» (y=384..444)
+  g_v3Spr.fillRoundRect(SIDE_W + 14, 384, 586, 58, 14, pc.busy ? S_RGB16(46, 36, 12) : S_RGB16(14, 52, 42));
+  g_v3Spr.drawRoundRect(SIDE_W + 14, 384, 586, 58, 14, pc.busy ? C_GOLD : C_OK);
+  sfDraw(g_v3Spr, SF20, pc.busy ? "Запрос Open-Meteo..." : "Определить высоту и откалибровать",
+         SIDE_W + 307, 404, pc.busy ? C_GOLD : C_OK, SF_MC);
+  sfDrawFit(g_v3Spr, pc.status, SIDE_W + 307, 428, 560, C_DIM, SF_MC, SF12, SF12, SF12);
+}
+
+static void drawPageSound() {
+  char b[24];
+  snprintf(b, sizeof(b), "%d / 21", g_set.volAlarmDay);
+  drawStepRow(66,  "Громкость будильника (день)", b);
+  snprintf(b, sizeof(b), "%d / 21", g_set.volAlarmNight);
+  drawStepRow(118, "Громкость будильника (ночь)", b);
+  snprintf(b, sizeof(b), "%d мин", g_set.alarmAutoStopMin);
+  drawStepRow(170, "Автостоп будильника", b);
+  drawToggleRow(222, "Озвучивать время днём", g_set.chimeDay);
+  drawToggleRow(274, "Озвучивать время ночью", g_set.chimeNight);
+  snprintf(b, sizeof(b), "%d / 21", g_set.volChimeDay);
+  drawStepRow(326, "Громкость озвучки (день)", b);
+  // Голос + Тест внизу (y=382)
+  g_v3Spr.fillRoundRect(SIDE_W + 14, 382, 396, 56, 12, C_CARD);
+  g_v3Spr.drawRoundRect(SIDE_W + 14, 382, 396, 56, 12, C_LINE);
+  sfDraw(g_v3Spr, SF12, "ГОЛОС (ТАП ДЛЯ СМЕНЫ)", SIDE_W + 28, 398, C_DIM, SF_ML);
+  sfDraw(g_v3Spr, SF20, VOICE_NAMES[g_set.chimeVoice < 4 ? g_set.chimeVoice : 0], SIDE_W + 28, 422, C_GOLD, SF_ML);
+
+  bool chPlay = chimeTestActive();
+  drawPillBtn(SIDE_W + 422, 382, 178, 56, chPlay ? "СТОП" : "Тест голоса", chPlay, chPlay ? C_ERR : C_CYAN);
+}
+
+static void drawPageAlarms() {
+  // 7 дней недели (y=66..110)
+  for (int i = 0; i < 7; i++) {
+    int bx = SIDE_W + 14 + i * 84;
+    bool sel = (i == s_selDay);
+    bool en  = g_set.alarmEn[wdayOf(i)];
+    g_v3Spr.fillRoundRect(bx, 66, 78, 44, 10, sel ? C_CYAN : C_CARD);
+    g_v3Spr.drawRoundRect(bx, 66, 78, 44, 10, sel ? C_CYAN : (en ? C_GOLD : C_LINE));
+    sfDraw(g_v3Spr, SF15, DAY_NAMES[i], bx + 39, 88, sel ? C_BG : (en ? C_GOLD : C_DIM), SF_MC);
+    if (en) g_v3Spr.fillCircle(bx + 66, 76, 4, sel ? C_BG : C_GOLD);
+  }
+  int wd = wdayOf(s_selDay);
+  drawToggleRow(124, "Будильник включён в этот день", g_set.alarmEn[wd]);
+  char b[24];
+  snprintf(b, sizeof(b), "%02d ч", g_set.alarmH[wd]);
+  drawStepRow(180, "Часы", b);
+  snprintf(b, sizeof(b), "%02d мин", g_set.alarmM[wd]);
+  drawStepRow(236, "Минуты", b);
+  snprintf(b, sizeof(b), "%03u.mp3", (unsigned)g_set.alarmTrack[wd]);
+  drawStepRow(292, "Мелодия (/alarms/NNN.mp3)", b);
+
+  bool playing = alarmTestActive();
+  drawPillBtn(SIDE_W + 14, 366, 586, 56, playing ? "Остановить проверку мелодии" : "Проверить мелодию будильника",
+              playing, playing ? C_ERR : C_OK);
+}
+
+static void drawPageLinesIcons() {
+  drawSubTabs("Бегущая строка (часы)", "Стиль иконок погоды", s_subLn);
+  if (s_subLn == 0) {
+    for (int i = 0; i < CLOCK_LINE_COUNT; i++) {
+      int y = 112 + i * 112;
+      const LineCfg& L = g_set.line[i];
+      g_v3Spr.fillRoundRect(SIDE_W + 14, y, 586, 102, 14, C_CARD);
+      g_v3Spr.drawRoundRect(SIDE_W + 14, y, 586, 102, 14, L.en ? C_LINE : S_RGB16(24, 32, 48));
+      sfDraw(g_v3Spr, SF15, CLOCK_LINE_NAMES[i], SIDE_W + 28, y + 26, C_TEXT, SF_ML);
+      drawPillBtn(SIDE_W + 190, y + 8, 86, 36, L.en ? "ВКЛ" : "ВЫКЛ", L.en, C_OK);
+      drawPillBtn(SIDE_W + 304, y + 8, 48, 36, "-", false);
+      char sb[24]; snprintf(sb, sizeof(sb), "ск. %d", L.speed);
+      sfDraw(g_v3Spr, SF15, sb, SIDE_W + 402, y + 26, C_GOLD, SF_MC);
+      drawPillBtn(SIDE_W + 452, y + 8, 48, 36, "+", false);
+      for (int k = 0; k < 8; k++) {
+        int cx = SIDE_W + 48 + k * 72;
+        g_v3Spr.fillRoundRect(cx - 26, y + 58, 52, 30, 10, rgb24(PALETTE[k]));
+        if ((L.rgb & 0xFFFFFF) == PALETTE[k]) g_v3Spr.drawRoundRect(cx - 29, y + 55, 58, 36, 12, C_TEXT);
+      }
+    }
+  } else {
+    for (int i = 0; i < ICON_STYLE_COUNT; i++) {
+      int y = 114 + i * 82;
+      bool sel = (g_iconStyle == i);
+      g_v3Spr.fillRoundRect(SIDE_W + 14, y, 586, 72, 14, sel ? S_RGB16(18, 40, 62) : C_CARD);
+      g_v3Spr.drawRoundRect(SIDE_W + 14, y, 586, 72, 14, sel ? C_CYAN : C_LINE);
+      sfDraw(g_v3Spr, SF20, ICON_STYLE_NAMES[i], SIDE_W + 36, y + 36, sel ? C_CYAN : C_TEXT, SF_ML);
+      g_v3Spr.fillCircle(756, y + 36, 14, sel ? C_CYAN : C_BTN);
+      if (sel) sfIconCheck(g_v3Spr, 750, 30 + y, 12, C_BG);
+    }
+  }
+}
+
+static void drawPageV4() {
+  V4Flags fl; v4FlagsGet(fl);
+  drawToggleRow(66,  "Тихий режим (Не беспокоить / DND)", fl.dndManual, C_PURP);
+  drawToggleRow(120, "Красный ночной фильтр («кабина»)", fl.redManual, C_ERR);
+  drawToggleRow(174, "Авто-красный фильтр ночью", fl.redAutoNight, C_ERR);
+  drawToggleRow(228, "Защита от детей (блокировка тача)", fl.childLock, C_GOLD);
+  drawToggleRow(282, "Расписание экранов (Утро/День/Ночь)", fl.schedEn, C_CYAN);
+  drawToggleRow(336, "Еженедельный бэкап в Telegram", fl.tgAutoBackupEn, C_OK);
+
+  // Нижняя строка: IP + безопасная 2-шаговая перезагрузка
+  bool armed = s_rebootArm && (uint32_t)(millis() - s_rebootArm) < 5000UL;
+  g_v3Spr.fillRoundRect(SIDE_W + 14, 394, 344, 52, 12, C_CARD);
+  g_v3Spr.drawRoundRect(SIDE_W + 14, 394, 344, 52, 12, C_LINE);
+  char ipb[64]; snprintf(ipb, sizeof(ipb), "Веб: http://%s", WiFi.localIP().toString().c_str());
+  sfDrawFit(g_v3Spr, ipb, SIDE_W + 26, 420, 320, C_DIM, SF_ML, SF15, SF12, SF12);
+
+  g_v3Spr.fillRoundRect(SIDE_W + 370, 394, 230, 52, 12, armed ? S_RGB16(100, 22, 22) : C_BTN);
+  g_v3Spr.drawRoundRect(SIDE_W + 370, 394, 230, 52, 12, C_ERR);
+  sfDraw(g_v3Spr, SF15, armed ? "Точно? Нажмите!" : "Перезагрузить", SIDE_W + 485, 420, C_ERR, SF_MC);
+}
+
+static void drawAll() {
+  if (!uiV3EnsureSprite()) return;
+  uiStyleBg(g_v3Spr, ST_CYAN);
+
+  // Левая боковая панель (стеклянная в темах 0/1, тёмная в OLED)
+  if (g_uiTheme == 2) {
+    g_v3Spr.fillRect(0, 0, SIDE_W, 480, C_SIDE);
+    g_v3Spr.drawFastVLine(SIDE_W, 0, 480, C_LINE);
+  } else {
+    sfFillGlassRoundRect(g_v3Spr, 0, 0, SIDE_W, 480, 0, S_RGB16(7, 12, 24), 178, 0, 0);
+    sfFillGlassRoundRect(g_v3Spr, SIDE_W, 0, 1, 480, 0, TFT_WHITE, 44, 0, 0);
+  }
+  sfDraw(g_v3Spr, SF15, "НАСТРОЙКИ", 16, 19, C_CYAN, SF_ML);
+  sfDraw(g_v3Spr, SF12, "SKYCAST v" FW_VERSION, 16, 39, C_MUTE, SF_ML);
+  g_v3Spr.drawFastHLine(12, HEAD_H - 1, SIDE_W - 24, C_LINE);
 
   for (int i = 0; i < NPAGES; i++) {
-    bool act = (i == pageIdx);
-    int x = TAB_X0 + i * TAB_STEP;
-    uint16_t bg = act ? C_ACC : C_BTN;
-    uint16_t fg = act ? C_BG : C_TEXT;
-    gfx.fillRoundRect(x, TAB_Y, TAB_W, TAB_H, TAB_H / 2, bg);
-    drawTabIcon(i, x + TAB_W / 2, TAB_Y + TAB_H / 2, fg, bg);
+    int y = 66 + i * 58;
+    bool act = (i == s_page);
+    if (act) {
+      uiStyleCard(g_v3Spr, 10, y, SIDE_W - 20, 48, 12, C_CYAN, S_RGB16(18, 44, 70));
+      g_v3Spr.fillRoundRect(12, y + 10, 4, 28, 2, C_CYAN);
+    }
+    sfDrawFit(g_v3Spr, PAGE_NAMES[i], 24, y + 24, SIDE_W - 36, act ? C_TEXT : C_DIM, SF_ML, SF15, SF15, SF12);
   }
-  
-  // Кнопка "Назад"
-  gfx.fillRoundRect(BACK_X, BACK_Y, BACK_W, BACK_H, BACK_H / 2, C_BTN);
-  fit("Назад", BACK_X + BACK_W / 2, BACK_Y + BACK_H / 2, BACK_W - 12, C_TEXT, C_BTN, textdatum_t::middle_center);
 
-  // Кнопка перезагрузки в виде иконки слева от "Назад"
-  uint16_t rstBg = RGB16(80, 25, 25);
-  gfx.fillRoundRect(RST_X, RST_Y, RST_W, RST_H, RST_H / 2, rstBg);
-  drawRebootIcon(RST_X, RST_Y, RST_W, RST_H, C_TEXT);
+  // Правая шапка
+  sfDraw(g_v3Spr, SF26, PAGE_NAMES[s_page], SIDE_W + 18, 28, C_TEXT, SF_ML);
+  tm t{};
+  if (localTimeNow(&t)) {
+    char tb[12]; snprintf(tb, sizeof(tb), "%02d:%02d", t.tm_hour, t.tm_min);
+    sfDraw(g_v3Spr, SF20, tb, 662, 28, C_DIM, SF_MR);
+  }
+  drawPillBtn(678, 10, 108, 36, "Готово", true, C_OK);
+  g_v3Spr.drawFastHLine(SIDE_W + 14, HEAD_H - 1, 586, C_LINE);
 
-  gfx.drawFastHLine(24, 70, 752, C_LINE);
+  switch (s_page) {
+    case 0: drawPageScreen(); break;
+    case 1: drawPageClock(); break;
+    case 2: drawPagePressure(); break;
+    case 3: drawPageSound(); break;
+    case 4: drawPageAlarms(); break;
+    case 5: drawPageLinesIcons(); break;
+    case 6: drawPageV4(); break;
+  }
 
-  const Page& p = PAGES[pageIdx];
-  for (int i = 0; i < p.n; i++) drawCtl(p.c[i]);
+  gfxPushSpriteDiff(g_v3Spr);
 }
 
-static bool inRect(int px, int py, int x, int y, int w, int h) {
-  return px >= x - PAD && px < x + w + PAD && py >= y - PAD && py < y + h + PAD;
+// ---------- применение шага +/- ----------
+static int stepInt(int v, int dir, int lo, int hi, int st, bool wrap) {
+  v += dir * st;
+  if (v > hi) v = wrap ? lo : hi;
+  if (v < lo) v = wrap ? hi : lo;
+  return v;
 }
 
-static void stepCtl(const Ctl& c, int dir) {
-  int v = getVal(c.id) + dir * c.step;
-  if (v > c.vmax) v = c.wrap ? c.vmin : c.vmax;
-  if (v < c.vmin) v = c.wrap ? c.vmax : c.vmin;
-  setVal(c.id, v);
-  drawCtl(c);
+static void applyStep(int page, int row, int dir) {
+  if (page == 0) {
+    if (row == 0) { g_set.brDay = (uint8_t)stepInt(g_set.brDay, dir, 5, 100, 5, false); brightnessSetPercent(g_set.brDay); }
+    else if (row == 1) { g_set.brNight = (uint8_t)stepInt(g_set.brNight, dir, 5, 100, 5, false); brightnessSetPercent(g_set.brNight); }
+    else if (row == 2) g_set.nightStart = (uint16_t)stepInt(g_set.nightStart, dir, 0, 1410, 30, true);
+    else if (row == 3) g_set.nightEnd   = (uint16_t)stepInt(g_set.nightEnd,   dir, 0, 1410, 30, true);
+    else if (row == 5) g_weatherTheme   = (uint8_t)stepInt(g_weatherTheme, dir, 0, WEATHER_THEME_COUNT - 1, 1, true);
+    else if (row == 6) g_uiTheme        = (uint8_t)stepInt(g_uiTheme,      dir, 0, UI_THEME_COUNT - 1,      1, true);
+    else if (row == 7) {
+      int cur = g_autoCarouselSec;
+      if (dir > 0) cur = (cur == 0) ? 15 : min(300, cur + 15);
+      else         cur = (cur <= 15) ? 0 : cur - 15;
+      g_autoCarouselSec = (uint16_t)cur;
+    }
+  } else if (page == 1 && s_subClk == 0) {
+    if (row == 1) g_clockLayout = (uint8_t)stepInt(g_clockLayout, dir, 0, CLOCK_LAYOUT_COUNT - 1, 1, true);
+    else if (row == 2) g_clockFont = (uint8_t)stepInt(g_clockFont, dir, 0, CLOCK_FONT_COUNT - 1, 1, true);
+    else if (row == 3) g_textFont  = (uint8_t)stepInt(g_textFont,  dir, 0, TEXT_FONT_COUNT - 1, 1, true);
+  } else if (page == 2) {
+    V4PresCal pc; v4PresGet(pc);
+    if (row == 0) v4PresSetCfg(pc.mode, (int16_t)stepInt(pc.floorM, dir, -50, 300, 3, false), pc.manualMm);
+    else if (row == 1) {
+      float m = pc.manualMm + dir * 0.5f;
+      if (m < -30.0f) m = -30.0f;
+      if (m > 30.0f)  m = 30.0f;
+      v4PresSetCfg(pc.mode, pc.floorM, m);
+    }
+  } else if (page == 3) {
+    if (row == 0) g_set.volAlarmDay = (uint8_t)stepInt(g_set.volAlarmDay, dir, 0, 21, 1, false);
+    else if (row == 1) g_set.volAlarmNight = (uint8_t)stepInt(g_set.volAlarmNight, dir, 0, 21, 1, false);
+    else if (row == 2) g_set.alarmAutoStopMin = (uint8_t)stepInt(g_set.alarmAutoStopMin, dir, 1, 60, 1, false);
+    else if (row == 5) g_set.volChimeDay = (uint8_t)stepInt(g_set.volChimeDay, dir, 0, 21, 1, false);
+  } else if (page == 4) {
+    int wd = wdayOf(s_selDay);
+    if (row == 1) g_set.alarmH[wd] = (uint8_t)stepInt(g_set.alarmH[wd], dir, 0, 23, 1, true);
+    else if (row == 2) g_set.alarmM[wd] = (uint8_t)stepInt(g_set.alarmM[wd], dir, 0, 59, 1, true);
+    else if (row == 3) g_set.alarmTrack[wd] = (uint16_t)stepInt(g_set.alarmTrack[wd], dir, 1, 999, 1, true);
+  } else if (page == 5 && s_subLn == 0 && row >= 0 && row < CLOCK_LINE_COUNT) {
+    g_set.line[row].speed = (uint8_t)stepInt(g_set.line[row].speed, dir, 1, 10, 1, false);
+  }
+  drawAll();
+}
+
+static bool handleStepHit(int x, int y, int rowY, int page, int rowIdx, int rh = 46) {
+  if (y < rowY || y > rowY + rh) return false;
+  if (x >= 500 && x <= 572) { applyStep(page, rowIdx, -1); s_holdPage = page; s_holdRow = rowIdx; s_holdDir = -1; return true; }
+  if (x >= 724 && x <= 794) { applyStep(page, rowIdx, +1); s_holdPage = page; s_holdRow = rowIdx; s_holdDir = +1; return true; }
+  return false;
 }
 
 static void handlePress(int x, int y) {
-  if (y < 66) {
-    for (int i = 0; i < NPAGES; i++) {
-      if (inRect(x, y, TAB_X0 + i * TAB_STEP, TAB_Y, TAB_W, TAB_H)) {
-        if (i != pageIdx) {
-          pageIdx = i;
-          alarmTestStop();
-          chimeTestStop();
-          brightnessAuto();
-          drawPage();
-        }
-        return;
-      }
+  // Кнопка «Готово» в правом верхнем углу
+  if (y <= HEAD_H && x >= 668) { s_closeReq = true; return; }
+
+  // Левая боковая панель
+  if (x < SIDE_W && y >= 62) {
+    int np = (y - 66) / 58;
+    if (np >= 0 && np < NPAGES && np != s_page) {
+      s_page = np;
+      s_rebootArm = 0;
+      alarmTestStop();
+      chimeTestStop();
+      brightnessAuto(false);
+      drawAll();
     }
     return;
   }
-  
-  if (inRect(x, y, BACK_X, BACK_Y, BACK_W, BACK_H)) { closeReq = true; return; }
+  if (x < SIDE_W) return;
 
-  // Нажатие на иконку перезагрузки
-  if (inRect(x, y, RST_X, RST_Y, RST_W, RST_H)) {
-    gfx.fillScreen(C_BG);
-    fit("Перезагрузка...", 400, 240, 600, C_ACC, C_BG, textdatum_t::middle_center);
-    delay(800);
-    ESP.restart();
-    return;
-  }
-
-  const Page& p = PAGES[pageIdx];
-  for (int i = 0; i < p.n; i++) {
-    const Ctl& c = p.c[i];
-    int ry = rowY(c.row);
-    if (c.kind == K_STEP) {
-      if (inRect(x, y, X_MINUS, ry, BTN_W, BTN_H)) { stepCtl(c, -1); heldCtl = i; heldDir = -1; return; }
-      if (inRect(x, y, X_PLUS, ry, BTN_W, BTN_H))  { stepCtl(c, +1); heldCtl = i; heldDir = +1; return; }
-    } else if (c.kind == K_TOGGLE) {
-      if (inRect(x, y, X_MINUS, ry, X_PLUS + BTN_W - X_MINUS, BTN_H)) {
-        setVal(c.id, getVal(c.id) ? 0 : 1);
-        drawCtl(c);
-        if (c.id == ID_AL_EN) drawCtl(p.c[0]);
-        return;
-      }
-    } else if (c.kind == K_DAYSEL) {
-      for (int d = 0; d < 7; d++) {
-        if (inRect(x, y, 24 + d * 108, ry, 98, BTN_H)) {
-          if (d != selDay) { selDay = d; alarmTestStop(); chimeTestStop(); drawPage(); }
-          return;
+  if (s_page == 0) {
+    if (handleStepHit(x, y, 62,  0, 0, 44)) return;
+    if (handleStepHit(x, y, 112, 0, 1, 44)) return;
+    if (handleStepHit(x, y, 162, 0, 2, 44)) return;
+    if (handleStepHit(x, y, 212, 0, 3, 44)) return;
+    if (y >= 262 && y <= 306 && x >= 640) { g_smoothNightBr = !g_smoothNightBr; drawAll(); return; }
+    if (handleStepHit(x, y, 312, 0, 5, 44)) return;
+    if (handleStepHit(x, y, 362, 0, 6, 44)) return;
+    if (handleStepHit(x, y, 412, 0, 7, 44)) return;
+  } else if (s_page == 1) {
+    if (y >= 62 && y <= 104) { s_subClk = (x < SIDE_W + 307) ? 0 : 1; drawAll(); return; }
+    if (s_subClk == 0) {
+      if (y >= 112 && y <= 158 && x >= 640) { g_set.clockAtNight = !g_set.clockAtNight; drawAll(); return; }
+      if (handleStepHit(x, y, 168, 1, 1)) return;
+      if (handleStepHit(x, y, 224, 1, 2)) return;
+      if (handleStepHit(x, y, 280, 1, 3)) return;
+    } else {
+      for (int r = 0; r < 5; r++) {
+        int ry = 112 + r * 66;
+        if (y >= ry && y <= ry + 56) {
+          for (int k = 0; k < 8; k++) {
+            int cx = 362 + k * 54;
+            if (abs(x - cx) <= 24) {
+              if (r == 0) g_clockColor = PALETTE[k];
+              else if (r == 1) g_dateColor = PALETTE[k];
+              else if (r == 2) g_weekdayColor = PALETTE[k];
+              else if (r == 3) g_monthColor = PALETTE[k];
+              else             g_secColor = PALETTE[k];
+              drawAll();
+              return;
+            }
+          }
         }
       }
-    } else if (c.kind == K_LINE) {
-      int li = c.row, ly = lineY(li);
-      if (inRect(x, y, 190, ly, 96, BTN_H)) { g_set.line[li].en = !g_set.line[li].en; drawCtl(c); return; }
-      if (inRect(x, y, 330, ly, 76, BTN_H)) { stepCtl(c, -1); heldCtl = i; heldDir = -1; return; }
-      if (inRect(x, y, 498, ly, 76, BTN_H)) { stepCtl(c, +1); heldCtl = i; heldDir = +1; return; }
-      for (int k = 0; k < 8; k++) {
-        if (inRect(x, y, 24 + k * 92, ly + 56, 84, 38)) { g_set.line[li].rgb = PALETTE[k]; drawCtl(c); return; }
+    }
+  } else if (s_page == 2) {
+    V4PresCal pc; v4PresGet(pc);
+    // 3 кнопки режима (y=210..254)
+    if (y >= 206 && y <= 258) {
+      int m = (x - (SIDE_W + 14)) / 198;
+      if (m >= 0 && m <= 2) { v4PresSetCfg((uint8_t)m, pc.floorM, pc.manualMm); drawAll(); }
+      return;
+    }
+    if (handleStepHit(x, y, 268, 2, 0)) return;
+    if (handleStepHit(x, y, 324, 2, 1)) return;
+    if (y >= 380 && y <= 448) {
+      v4PresRequestFetch();
+      drawAll();
+      return;
+    }
+  } else if (s_page == 3) {
+    if (handleStepHit(x, y, 66,  3, 0)) return;
+    if (handleStepHit(x, y, 118, 3, 1)) return;
+    if (handleStepHit(x, y, 170, 3, 2)) return;
+    if (y >= 222 && y <= 268 && x >= 640) { g_set.chimeDay = !g_set.chimeDay; drawAll(); return; }
+    if (y >= 274 && y <= 320 && x >= 640) { g_set.chimeNight = !g_set.chimeNight; drawAll(); return; }
+    if (handleStepHit(x, y, 326, 3, 5)) return;
+    if (y >= 380 && y <= 442) {
+      if (x < SIDE_W + 416) {
+        g_set.chimeVoice = (uint8_t)((g_set.chimeVoice + 1) % 4);
+        drawAll();
+      } else {
+        tm tt{}; chimeTestToggle(localTimeNow(&tt) ? tt.tm_hour : 12);
+        drawAll();
       }
-    } else if (c.kind == K_ICON) {
-      if (inRect(x, y, 16, iconRowY(c.row) - 6, 768, 76)) {
-        iconsSetStyle((uint8_t)c.row);
-        drawPage();
-        return;
-      }
-    } else if (c.kind == K_CLKCOL) {
-      for (int k = 0; k < 8; k++) {
-        if (inRect(x, y, 280 + k * 62, ry + 9, 56, 30)) {
-          clockColorSlot(c.row) = PALETTE[k];
-          drawCtl(c);
-          return;
+    }
+  } else if (s_page == 4) {
+    if (y >= 64 && y <= 114) {
+      int d = (x - (SIDE_W + 14)) / 84;
+      if (d >= 0 && d < 7 && d != s_selDay) { s_selDay = d; alarmTestStop(); drawAll(); }
+      return;
+    }
+    int wd = wdayOf(s_selDay);
+    if (y >= 124 && y <= 170 && x >= 640) { g_set.alarmEn[wd] = !g_set.alarmEn[wd]; drawAll(); return; }
+    if (handleStepHit(x, y, 180, 4, 1)) return;
+    if (handleStepHit(x, y, 236, 4, 2)) return;
+    if (handleStepHit(x, y, 292, 4, 3)) return;
+    if (y >= 362 && y <= 426) { alarmTestToggle(wd); drawAll(); return; }
+  } else if (s_page == 5) {
+    if (y >= 62 && y <= 104) { s_subLn = (x < SIDE_W + 307) ? 0 : 1; drawAll(); return; }
+    if (s_subLn == 0) {
+      for (int i = 0; i < CLOCK_LINE_COUNT; i++) {
+        int ry = 112 + i * 112;
+        if (y >= ry && y <= ry + 48) {
+          if (x >= SIDE_W + 186 && x <= SIDE_W + 282) { g_set.line[i].en = !g_set.line[i].en; drawAll(); return; }
+          if (x >= SIDE_W + 298 && x <= SIDE_W + 358) { applyStep(5, i, -1); s_holdPage = 5; s_holdRow = i; s_holdDir = -1; return; }
+          if (x >= SIDE_W + 446 && x <= SIDE_W + 506) { applyStep(5, i, +1); s_holdPage = 5; s_holdRow = i; s_holdDir = +1; return; }
+        } else if (y >= ry + 54 && y <= ry + 96) {
+          for (int k = 0; k < 8; k++) {
+            int cx = SIDE_W + 48 + k * 72;
+            if (abs(x - cx) <= 30) { g_set.line[i].rgb = PALETTE[k]; drawAll(); return; }
+          }
         }
       }
-    } else if (c.kind == K_ACTION) {
-      if (inRect(x, y, X_MINUS, ry, X_PLUS + BTN_W - X_MINUS, BTN_H)) {
-        if (c.id == ID_TEST_CHIME) {
-          tm tt;
-          chimeTestToggle(getLocalTime(&tt, 0) ? tt.tm_hour : 12);
-        } else {
-          alarmTestToggle(wdayOf(selDay));
-        }
-        drawCtl(c);
-        return;
+    } else {
+      for (int i = 0; i < ICON_STYLE_COUNT; i++) {
+        int ry = 114 + i * 82;
+        if (y >= ry && y <= ry + 72) { iconsSetStyle((uint8_t)i); drawAll(); return; }
       }
+    }
+  } else if (s_page == 6) {
+    V4Flags fl; v4FlagsGet(fl);
+    bool chg = false;
+    if (y >= 66 && y <= 112 && x >= 640)       { fl.dndManual = !fl.dndManual; chg = true; }
+    else if (y >= 120 && y <= 166 && x >= 640) { fl.redManual = !fl.redManual; chg = true; }
+    else if (y >= 174 && y <= 220 && x >= 640) { fl.redAutoNight = !fl.redAutoNight; chg = true; }
+    else if (y >= 228 && y <= 274 && x >= 640) { fl.childLock = !fl.childLock; chg = true; }
+    else if (y >= 282 && y <= 328 && x >= 640) { fl.schedEn = !fl.schedEn; chg = true; }
+    else if (y >= 336 && y <= 382 && x >= 640) { fl.tgAutoBackupEn = !fl.tgAutoBackupEn; chg = true; }
+    else if (y >= 390 && y <= 450 && x >= SIDE_W + 366) {
+      uint32_t now = millis();
+      if (s_rebootArm && (uint32_t)(now - s_rebootArm) < 5000UL) {
+        settingsSave();
+        v4FlushIfNeeded();
+        ESP.restart();
+      } else {
+        s_rebootArm = now ? now : 1;
+        drawAll();
+      }
+      return;
+    }
+    if (chg) {
+      v4FlagsSet(fl);
+      g_nightRedActive = v4IsRedNightActive();
+      drawAll();
     }
   }
 }
 
 void uiSettingsOpen() {
-  pageIdx = 0;
-  closeReq = false;
-  wasDown = true;
-  heldCtl = -1;
-  lastActivity = millis();
-  drawPage();
+  s_page = 0;
+  s_closeReq = false;
+  s_wasDown = true;
+  s_holdPage = -1;
+  s_rebootArm = 0;
+  s_lastActMs = millis();
+  s_lastV4Ver = v4Version();
+  tm t{}; s_lastMin = localTimeNow(&t) ? t.tm_min : -1;
+  drawAll();
 }
 
 bool uiSettingsLoop() {
   uint32_t now = millis();
-  int32_t x, y;
+  int32_t x = 0, y = 0;
   bool down = gfx.getTouch(&x, &y);
 
+  // Также принимаем удалённый тач из браузера!
+  if (!down) {
+    int rx = 0, ry = 0;
+    if (integrationsTakeTouch(rx, ry)) {
+      s_lastActMs = now;
+      handlePress(rx, ry);
+    }
+  }
+
   if (down) {
-    lastActivity = now;
-    if (!wasDown) {
+    s_lastActMs = now;
+    if (!s_wasDown) {
       handlePress(x, y);
-      nextRepeat = now + 450;
-    } else if (heldCtl >= 0 && now >= nextRepeat) {
-      stepCtl(PAGES[pageIdx].c[heldCtl], heldDir);
-      nextRepeat = now + 110;
+      s_nextRepMs = now + 420UL;
+    } else if (s_holdPage >= 0 && (int32_t)(now - s_nextRepMs) >= 0) {
+      applyStep(s_holdPage, s_holdRow, s_holdDir);
+      s_nextRepMs = now + 110UL;
     }
   } else {
-    heldCtl = -1;
+    s_holdPage = -1;
   }
-  wasDown = down;
+  s_wasDown = down;
 
-  static bool lastAlarmTest = false, lastChimeTest = false;
+  // Автообновление экрана при ответе Open-Meteo, смене минуты или окончании теста звука
+  bool needRedraw = false;
+  uint32_t curV4 = v4Version();
+  if (curV4 != s_lastV4Ver) { s_lastV4Ver = curV4; needRedraw = true; }
+  tm t{}; int cm = localTimeNow(&t) ? t.tm_min : -1;
+  if (cm != s_lastMin) { s_lastMin = cm; needRedraw = true; }
   bool ta = alarmTestActive(), tc = chimeTestActive();
-  if (pageIdx == 3 && ta != lastAlarmTest) drawCtl(PG_ALARM[5]);
-  if (pageIdx == 2 && tc != lastChimeTest) drawCtl(PG_TIME[5]);
-  lastAlarmTest = ta;
-  lastChimeTest = tc;
+  if (ta != s_lastAlTest || tc != s_lastChTest) { s_lastAlTest = ta; s_lastChTest = tc; needRedraw = true; }
+  if (s_rebootArm && (uint32_t)(now - s_rebootArm) >= 5000UL) { s_rebootArm = 0; needRedraw = true; }
+  if (needRedraw && !s_closeReq) drawAll();
 
-  if (closeReq || now - lastActivity > IDLE_MS) {
+  if (s_closeReq || (uint32_t)(now - s_lastActMs) > IDLE_MS) {
     alarmTestStop();
     chimeTestStop();
+    uiV3CloseAll();
     return false;
   }
   return true;

@@ -1,4 +1,4 @@
-"""Регуляторы станции (яркость)."""
+"""Регуляторы станции SKYCAST (яркость с живой синхронизацией)."""
 from __future__ import annotations
 
 from homeassistant.components.number import NumberEntity, NumberMode
@@ -8,24 +8,23 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .coordinator import SkycastCoordinator
 from . import SkycastConfigEntry
 from .cleanup import remove_orphans
+from .coordinator import SkycastCoordinator
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: SkycastConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    device = DeviceInfo(identifiers={(DOMAIN, coordinator.host)})
+    device = coordinator.device_info
     entities = [SkycastBrightness(coordinator, device)]
     remove_orphans(hass, entry, "number", {e.unique_id for e in entities})
     async_add_entities(entities)
 
 
 class SkycastBrightness(CoordinatorEntity[SkycastCoordinator], NumberEntity):
-    """Яркость экрана станции."""
+    """Яркость подсветки экрана SKYCAST (5–100%)."""
 
     _attr_has_entity_name = False
     _attr_name = "Яркость экрана"
@@ -40,13 +39,19 @@ class SkycastBrightness(CoordinatorEntity[SkycastCoordinator], NumberEntity):
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.host}_brightness"
         self._attr_device_info = device
-        self._value = 80
+        self._fallback = 80
 
     @property
     def native_value(self) -> float:
-        return self._value
+        disp = (self.coordinator.data or {}).get("display") or {}
+        br = disp.get("brightness")
+        if isinstance(br, (int, float)) and 5 <= br <= 100:
+            self._fallback = int(br)
+            return float(self._fallback)
+        return float(self._fallback)
 
     async def async_set_native_value(self, value: float) -> None:
-        self._value = int(value)
-        await self.coordinator.async_send_command("brightness", int(value))
-        self.async_write_ha_state()
+        v = max(5, min(100, int(round(value))))
+        self._fallback = v
+        await self.coordinator.async_send_command("brightness", v)
+        await self.coordinator.async_request_refresh()

@@ -57,17 +57,22 @@ namespace ClockProLayout {
   constexpr uint16_t COL_COLD  = 0x463F; // #42C4FF (как C_COLD в ui.cpp)
   constexpr uint16_t COL_BAR   = 0x3C1E; // #3B82F6
   constexpr uint16_t COL_WARN  = 0xFE20; // #FFC400
+  constexpr uint16_t COL_SENS  = 0x3693; // изумрудная точка уличного датчика (#34D399)
 }
 
 struct ClockProExtra {
-  bool   hasHome = false;
-  float  homeTemp = 0.0f;
-  int    homeHum = 0;
-  bool   hasOut = false;
-  float  outTemp = 0.0f;
+  bool   hasHome     = false;
+  float  homeTemp    = 0.0f;
+  int    homeHum     = 0;
+  bool   hasOut      = false;
+  float  outTemp     = 0.0f;
+  bool   hasOutHum   = false;
+  int    outHum      = 0;
+  bool   hasOutPres  = false;
+  int    outPresMm   = 0;
   int    moonPhaseIdx = 0;   // индекс кадра в moon.bin (0..moonCount()-1)
-  int    moonPct = 0;        // освещённость Луны, 0..100%
-  char   ipStr[24] = "";     // текущий IP станции
+  int    moonPct      = 0;   // освещённость Луны, 0..100%
+  char   ipStr[24]    = "";  // текущий IP станции
 };
 
 // Полная перерисовка экрана (рамка + все блоки)

@@ -62,8 +62,8 @@ a{color:inherit;text-decoration:none}
 .card-h{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 .card-t{font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:#93c5fd}
 
-.scr-bar{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-top:10px}
-@media(max-width:520px){.scr-bar{grid-template-columns:repeat(3,1fr)}}
+.scr-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:10px}
+@media(max-width:480px){.scr-bar{grid-template-columns:repeat(2,1fr)}}
 .scr-btn{
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
   padding:8px 4px;border-radius:11px;border:1px solid var(--bd);background:var(--card2);
@@ -282,36 +282,150 @@ fieldset,.tile{background:var(--card);border:1px solid var(--bd);border-radius:v
 .bus-row .eta.off{color:var(--mut)}
 .stop-row{display:flex;flex-direction:column;gap:8px;margin-top:10px}
 .stop-row input{width:100%}
+.smart-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:6px}
+@media(max-width:480px){.smart-grid{grid-template-columns:repeat(2,1fr)}}
+.sm-btn{display:flex;align-items:center;justify-content:center;gap:6px;padding:11px 8px;border-radius:12px;border:1px solid var(--bd);background:var(--card2);color:var(--tx);font-size:13px;font-weight:700;cursor:pointer;transition:.16s;font-family:inherit}
+.sm-btn:hover{border-color:var(--bdh);transform:translateY(-1px)}
+.sm-btn.on{background:rgba(52,211,153,.18);border-color:var(--ok);color:#fff}
+.tm-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}
+.tm-val{font-size:20px;font-weight:800;color:var(--warn);font-variant-numeric:tabular-nums;margin-right:auto}
+.sub-lbl{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--mut);margin:10px 0 5px;font-weight:700}
+.pill-bar{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:6px}
+.pill-btn{padding:7px 6px;border-radius:10px;border:1px solid var(--bd);background:var(--card2);color:var(--mut);font-size:11.5px;font-weight:600;cursor:pointer;font-family:inherit;transition:.15s;text-align:center}
+.pill-btn:hover{border-color:var(--bdh);color:var(--tx)}
+.pill-btn.on{background:rgba(56,189,248,.22);border-color:var(--acc);color:#fff}
+.info-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:7px;margin-top:8px}
+.info-tile{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:10px;background:rgba(9,13,24,.6);border:1px solid var(--bd)}
+.info-tile span{font-size:12px;color:var(--mut)}.info-tile b{font-size:14px;color:var(--acc);font-variant-numeric:tabular-nums}
+.hist-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin:12px 0 6px}
+.hist-grp{display:flex;gap:4px}
+.hist-tab{padding:4px 9px;border-radius:8px;border:1px solid var(--bd);background:var(--card2);color:var(--mut);font-size:11.5px;font-weight:600;cursor:pointer;font-family:inherit}
+.hist-tab.on{background:rgba(56,189,248,.2);border-color:var(--acc);color:#fff}
+#histcv{width:100%;height:148px;display:block;border-radius:11px;background:rgba(7,11,22,.72);border:1px solid var(--bd)}
+.adv-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:9px;font-size:12.5px;color:#cbd5e1}
+.shot-img{width:100%;border-radius:11px;border:1px solid var(--bd);display:block;background:#000;cursor:crosshair}
+.todo-row{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:10px;background:rgba(9,13,24,.55);border:1px solid var(--bd);margin-bottom:6px;font-size:13.5px}
+.todo-row.done span{text-decoration:line-through;color:var(--mut)}
+.todo-row span{flex:1;cursor:pointer}
+.todo-add{display:flex;gap:6px;margin-top:8px}
+.todo-add input{flex:1;padding:8px 10px;font-size:13.5px}
 )CSS";
 static const char DASHBOARD[] PROGMEM = R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SKYCAST</title><link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/style.css"></head><body><main class="wrap">
-<div class="topbar"><div class="brand"><img src="/skycast.jpg" width="64" height="64" alt="SKYCAST"><span class="dot"></span></div><div class="badges"><span class="badge" id="signal">Wi-Fi</span><span class="badge" id="mqtt">MQTT …</span><button class="badge" id="reboot" aria-label="Перезагрузка">⏻</button></div></div>
+<div class="topbar"><div class="brand"><img src="/skycast.jpg" width="64" height="64" alt="SKYCAST"><span class="dot"></span></div><div class="badges"><span class="badge" id="ver">v…</span><span class="badge" id="signal">Wi-Fi</span><span class="badge" id="mqtt">MQTT …</span><button class="badge" id="reboot" aria-label="Перезагрузка">⏻</button></div></div>
 <div class="hero"><div class="bigclock" id="clock">--:--:--</div><div class="sub" id="date"></div></div>
-<div class="pillrow"><span class="pill" id="current">Сейчас · —</span></div>
-<div class="card"><div class="scr-bar" id="screens"></div><div class="act-row"><button class="chip-btn" onclick="command('screen')">🖼 Следующий экран</button><button class="chip-btn" onclick="command('weather')">🔄 Погода</button></div><div class="br-row"><span>💡 Яркость</span><input id="brightness" aria-label="Яркость" type="range" min="5" max="100" disabled><span class="br-val" id="level">—</span></div></div>
-<div class="card"><div class="card-h"><span class="card-t">🌡 Микроклимат</span><span class="badge" id="status" role="status">Подключение…</span></div><div class="stat3"><div class="box"><b id="temp">—</b><small>Дом</small></div><div class="box"><b id="humidity">—</b><small>Влажность</small></div><div class="box"><b id="pressure">—</b><small>Давление</small></div></div></div>
-<div class="card"><div class="card-h"><span class="card-t" id="place">🌤 Погода</span><span class="badge" id="outside">—</span></div><div class="fc3" id="forecast"></div></div>
+<div class="pillrow"><span class="pill" id="current">Сейчас · —</span><span class="pill" id="kpbadge" style="display:none">Kp —</span><span class="pill" id="airbadge" style="display:none">🌬 —</span><span class="pill" id="finbadge" style="display:none">💱 —</span></div>
+<div class="card"><div class="card-h"><span class="card-t">🖥 Экраны и управление</span><button class="chip-btn" onclick="openShot()" style="padding:5px 10px;font-size:12px">📷 Экран / Тач</button></div><div class="scr-bar" id="screens"></div><div class="sub-lbl">🎨 Стиль главного экрана погоды</div><div class="pill-bar" id="wxthemes"></div><div class="sub-lbl">✨ Стиль остальных экранов</div><div class="pill-bar" id="uithemes"></div><div class="sub-lbl">🕒 Раскладка экрана часов</div><div class="pill-bar" id="clklays"></div><div class="act-row"><button class="chip-btn" onclick="command('screen')">⏭ След. экран</button><button class="chip-btn" onclick="command('weather')">🔄 Погода</button><button class="chip-btn" id="awaybtn" onclick="toggleAway()">🌙 Никого нет</button><button class="chip-btn" id="dndbtn" onclick="command('dnd',-1)">🔕 DND</button><button class="chip-btn" id="redbtn" onclick="command('red',-1)">🔴 Ночь</button><button class="chip-btn" id="lockbtn" onclick="command('lock',-1)">🔒 Замок</button><button class="chip-btn" onclick="command('drawer')">⬇ Шторка</button><button class="chip-btn" onclick="command('morning')">☀ Утро</button><a class="chip-btn" href="/settings/v4">✨ v4</a><a class="chip-btn" href="/sd">💾 SD</a><a class="chip-btn" href="/logs">📜 Лог</a></div><div class="br-row"><span>💡 Яркость</span><input id="brightness" aria-label="Яркость" type="range" min="5" max="100" disabled><span class="br-val" id="level">—</span></div></div>
+<div class="card" id="shotcard" style="display:none"><div class="card-h"><span class="card-t">📷 Живой экран + Удалённый тач (800×480)</span><div class="hist-grp"><button class="hist-tab" onclick="refreshShot()">🔄 Обновить</button><a class="hist-tab" id="shotdl" href="/api/screenshot" download="skycast_screen.bmp">⬇ BMP</a><button class="hist-tab" onclick="el('shotcard').style.display='none'">✕</button></div></div><div class="hint" style="margin:0 0 8px">👆 Нажмите в любую точку изображения, чтобы отправить касание прямо на экран станции.</div><img id="shotimg" class="shot-img" alt="Экран SKYCAST"><div class="sub" id="shotst" style="margin-top:6px"></div></div>
+<div class="card"><div class="card-h"><span class="card-t">🏡 Умный дом и таймер</span><a class="badge" href="/settings/smart">⚙ кнопки и плитки</a></div><div class="smart-grid" id="smartgrid"></div><div class="info-grid" id="smartinfo" style="display:none"></div><div class="tm-row" id="timerbar"><span class="tm-val" id="tmval">⏱ —</span><button class="chip-btn" onclick="startTimer(5)">5м</button><button class="chip-btn" onclick="startTimer(10)">10м</button><button class="chip-btn" onclick="startTimer(15)">15м</button><button class="chip-btn" onclick="startTimer(30)">30м</button><button class="chip-btn" onclick="stopTimer()">⏹</button></div></div>
+<div class="card"><div class="card-h"><span class="card-t">📋 Дела и заметка дня</span><div class="hist-grp"><button class="hist-tab" onclick="todoAct('clear')">🧹 Очистить вып.</button><a class="hist-tab" href="/settings/v3">⚙ v3</a></div></div><div class="todo-add" style="margin-top:0;margin-bottom:8px"><input id="pininp" type="text" maxlength="95" placeholder="📌 Закреплённая заметка на главном экране..."><button class="chip-btn" onclick="savePin()">📌</button></div><div id="todolist"></div><div class="todo-add"><input id="todoinp" type="text" maxlength="95" placeholder="Новое дело или покупка..." onkeydown="if(event.key==='Enter')addTodo()"><button class="chip-btn" onclick="addTodo()">➕</button></div></div>
+<div class="card"><div class="card-h"><span class="card-t">🌡 Микроклимат и график 24 ч</span><span class="badge" id="status" role="status">Подключение…</span></div><div class="stat3"><div class="box"><b id="temp">—</b><small>Дом</small></div><div class="box"><b id="humidity">—</b><small>Влажность</small></div><div class="box"><b id="pressure">—</b><small>Давление</small></div></div><div class="hist-bar"><div class="hist-grp" id="histm"><button class="hist-tab on" onclick="setHistM(0)">Темп</button><button class="hist-tab" onclick="setHistM(1)">Влажн</button><button class="hist-tab" onclick="setHistM(2)">Давл</button></div><div class="hist-grp" id="histh"><button class="hist-tab" onclick="setHistH(6)">6ч</button><button class="hist-tab" onclick="setHistH(12)">12ч</button><button class="hist-tab on" onclick="setHistH(24)">24ч</button></div></div><canvas id="histcv" width="580" height="148"></canvas></div>
+<div class="card"><div class="card-h"><span class="card-t" id="place">🌤 Погода</span><span class="badge" id="outside">—</span></div><div class="adv-row" id="advice" style="display:none"></div><div class="fc3" id="forecast"></div></div>
 <div class="card"><div class="card-h"><span class="card-t">🚌 Транспорт</span><span class="badge" id="busstatus">—</span></div><div id="buslist"></div><div class="stop-row"><input id="stop0" type="text" placeholder="Остановка 1"><input id="stop1" type="text" placeholder="Остановка 2"><input id="stop2" type="text" placeholder="Остановка 3"><div class="stop-row" style="flex-direction:row;gap:8px"><input id="bushost" type="text" placeholder="https://host или 192.168.1.1" style="flex:2"><input id="busport" type="number" placeholder="8080" style="flex:1">
 <input id="buscity" type="text" placeholder="город (yar)" style="flex:1"></div>
 <button class="chip-btn" onclick="saveStops()">💾 Сохранить остановки</button></div></div>
 <div class="card net"><div class="netico">📶</div><div><div class="t" id="ssid">Wi-Fi</div><div class="s" id="address"></div></div><div class="bars" id="bars"></div></div>
-<nav class="nav"><a href="/">🏠 Дашборд</a><a href="/settings">⚙ Настройки</a><a href="/settings/integrations">📡 Интеграции</a><a href="/settings/receive">📥 Приём</a><a href="/settings/sensors">🌡 Датчики</a><a href="/settings/telegram">✉ Telegram</a><a href="/update">🔄 Прошивка</a></nav></main>
+<nav class="nav"><a href="/">🏠 Дашборд</a><a href="/settings">⚙ Настройки</a><a href="/settings/v4">✨ Модули v4</a><a href="/settings/v3">✨ v3</a><a href="/sd">💾 SD-карта</a><a href="/logs">📜 Журнал</a><a href="/settings/smart">🏡 Умный дом</a><a href="/settings/integrations">📡 Интеграции</a><a href="/settings/sensors">🌡 Датчики</a><a href="/settings/telegram">✉ Telegram</a><a href="/update">🔄 Прошивка</a></nav></main>
 <script>
 const el=id=>document.getElementById(id);
-const show=(id,value)=>el(id).textContent=value;
+const show=(id,value)=>{const x=el(id);if(x)x.textContent=value;};
 const fmt=(n,unit)=>Number.isFinite(n)?Math.round(n)+unit:'—';
-const modes=[['main','🌤','Погода'],['clock','🕒','Часы'],['clock_wx','🌦','Часы и погода'],['clock_pro','🕰','Часы Pro'],['home','🏡','Дома'],['info','📅','Сводка'],['bus','🚌','Транспорт']];
+const modes=[
+ ['main','🌤','Погода'],['clock','🕒','Часы'],['clock_wx','🌦','Часы+пог.'],['clock_pro','🕰','Часы Pro'],
+ ['home','🏠','Дома'],['info','📅','Сводка'],['bus','🚌','Транспорт'],['smart','🏡','Умный дом'],
+ ['rooms','🌡','Комнаты'],['hourly','⏱','24ч+Астро'],['calendar','📆','Календарь'],['alarms','⏰','Будильники'],
+ ['media','🎵','Медиа'],['photo','🖼','Фоторамка'],['notes','📋','Дела'],['air','🌬','Воздух/УФ'],
+ ['cam','📹','Камера'],['lamp','🕯','Ночник'],['net','🌐','Сеть/Бат.'],['radar','🌧','Радар'],
+ ['plan','🗺','План комн.'],['habits','🐾','Привычки'],['finance','💱','Валюты'],['qr','📶','QR Wi-Fi'],
+ ['doodle','✏','Записка'],['focus','🍅','Помодоро'],
+ ['shop','🛒','Покупки'],['family','👨‍👩‍👧','Кто дома'],['energy','⚡','Энергия'],['schedule','📅','Планы/ЖКХ'],
+ ['climate','🌡','Климат HA'],['world','🌍','Мир/Рекорды'],['diag','🩺','Диагност.']
+];
+const wxThemes=['Классика','Живое Небо','PRO','Открытка','Умный дашб.'];
+const uiThemes=['Атмосферное стекло','Живой фон','OLED-кабина'];
+const clkLays=['Снизу','Сверху','Стрелки','Отрывной','Никси ИН-14','Словами'];
 async function command(name,value=0){
   try{
     const r=await fetch('/api/cmd?c='+name+'&v='+value);
     if(!r.ok)throw Error();
     setTimeout(refresh,400);
-   renderBus(d);
- }catch{show('status','Команда не отправлена')}
+  }catch{show('status','Команда не отправлена')}
+}
+async function pressSmart(i){
+  try{const r=await fetch('/api/smart/press?i='+i,{method:'POST'});if(r.ok)setTimeout(refreshSmart,350);}catch{}
+}
+async function startTimer(m){
+  try{await fetch('/api/timer?m='+m,{method:'POST'});setTimeout(refreshSmart,300);}catch{}
+}
+async function stopTimer(){
+  try{await fetch('/api/timer?action=stop',{method:'POST'});setTimeout(refreshSmart,300);}catch{}
+}
+function openShot(){el('shotcard').style.display='';refreshShot();}
+function refreshShot(){
+  const img=el('shotimg');show('shotst','Загрузка BMP с дисплея…');
+  img.onload=()=>show('shotst','Обновлено: '+new Date().toLocaleTimeString('ru-RU')+' (клик по экрану = тач)');
+  img.onerror=()=>show('shotst','Ошибка загрузки скриншота');
+  img.src='/api/screenshot?t='+Date.now();
+}
+el('shotimg').onclick=async e=>{
+  const img=el('shotimg'),r=img.getBoundingClientRect();
+  if(!r.width||!r.height)return;
+  const x=Math.max(0,Math.min(799,Math.round((e.clientX-r.left)/r.width*800)));
+  const y=Math.max(0,Math.min(479,Math.round((e.clientY-r.top)/r.height*480)));
+  show('shotst','👆 Отправка касания ('+x+', '+y+')…');
+  try{
+    await fetch('/api/touch?x='+x+'&y='+y,{method:'POST'});
+    setTimeout(refreshShot,550);setTimeout(refresh,700);
+  }catch{show('shotst','Ошибка удалённого тачскрина');}
+};
+let awayState=false;
+async function toggleAway(){
+  try{
+    await fetch('/api/away?v='+(awayState?0:1),{method:'POST'});
+    setTimeout(refresh,400);
+  }catch{}
+}
+async function todoAct(act,i=0,t=''){
+  try{
+    const body=new URLSearchParams({act,i:String(i),t});
+    await fetch('/api/todo',{method:'POST',body});
+    setTimeout(refreshV3,250);
+  }catch{}
+}
+function addTodo(){const inp=el('todoinp');const v=(inp.value||'').trim();if(!v)return;inp.value='';todoAct('add',0,v);}
+function savePin(){const inp=el('pininp');todoAct('pin',0,(inp.value||'').trim());}
+async function refreshV3(){
+  try{
+    const r=await fetch('/api/v3',{cache:'no-store'});if(!r.ok)return;
+    const v=await r.json();
+    if(el('pininp')&&document.activeElement!==el('pininp'))el('pininp').value=v.pin||'';
+    const tl=el('todolist');tl.replaceChildren();
+    const arr=v.todos||[];
+    if(!arr.length){const e=document.createElement('div');e.className='sub';e.textContent='Список дел пуст — добавьте ниже или через Telegram /todo';tl.append(e);}
+    arr.forEach((it,idx)=>{
+      const row=document.createElement('div');row.className='todo-row'+(it.d?' done':'');
+      const ck=document.createElement('button');ck.className='hist-tab';ck.textContent=it.d?'☑':'☐';ck.onclick=()=>todoAct('toggle',idx);
+      const sp=document.createElement('span');sp.textContent=it.t;sp.onclick=()=>todoAct('toggle',idx);
+      const dl=document.createElement('button');dl.className='hist-tab';dl.textContent='✕';dl.onclick=()=>todoAct('del',idx);
+      row.append(ck,sp,dl);tl.append(row);
+    });
+  }catch{}
 }
 modes.forEach(([name,icon,label])=>{
   const b=document.createElement('button');b.className='scr-btn';
   const i=document.createElement('b');i.textContent=icon;b.append(i,label);
   b.onclick=()=>command(name);el('screens').append(b);
+});
+wxThemes.forEach((lbl,idx)=>{
+  const b=document.createElement('button');b.className='pill-btn';b.textContent=lbl;
+  b.onclick=()=>command('wxtheme',idx);el('wxthemes').append(b);
+});
+uiThemes.forEach((lbl,idx)=>{
+  const b=document.createElement('button');b.className='pill-btn';b.textContent=lbl;
+  b.onclick=()=>command('uitheme',idx);el('uithemes').append(b);
+});
+clkLays.forEach((lbl,idx)=>{
+  const b=document.createElement('button');b.className='pill-btn';b.textContent=lbl;
+  b.onclick=()=>command('clklay',idx);el('clklays').append(b);
 });
 el('brightness').oninput=e=>show('level',e.target.value+'%');
 el('brightness').onchange=e=>command('brightness',e.target.value);
@@ -323,28 +437,132 @@ function tick(){
  show('clock',time.toLocaleTimeString('ru-RU',{timeZone:'UTC'}));
  show('date',time.toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long',timeZone:'UTC'}));
 }
+let histM=0,histH=24;
+function setHistM(m){histM=m;Array.from(el('histm').children).forEach((b,i)=>b.classList.toggle('on',i===m));refreshHist();}
+function setHistH(h){histH=h;const hs=[6,12,24];Array.from(el('histh').children).forEach((b,i)=>b.classList.toggle('on',hs[i]===h));refreshHist();}
+async function refreshHist(){
+ try{
+  const r=await fetch('/api/history?m='+histM+'&h='+histH,{cache:'no-store'});if(!r.ok)return;
+  const d=await r.json();drawHist(d);
+ }catch{}
+}
+function drawHist(d){
+ const cv=el('histcv');if(!cv)return;const ctx=cv.getContext('2d'),W=cv.width,H=cv.height;
+ ctx.clearRect(0,0,W,H);
+ const pts=d.points||[],cols=['#fbbf24','#38bdf8','#34d399'],col=cols[d.metric||0]||'#38bdf8';
+ ctx.font='12px sans-serif';
+ if(pts.length<2){
+  ctx.fillStyle='#8b9bb4';ctx.textAlign='center';
+  ctx.fillText('Накопление истории датчика (шаг 5 мин)…',W/2,H/2+4);return;
+ }
+ const padL=44,padR=14,padT=16,padB=24,gW=W-padL-padR,gH=H-padT-padB;
+ let mn=Infinity,mx=-Infinity;
+ pts.forEach(p=>{if(p[1]<mn)mn=p[1];if(p[1]>mx)mx=p[1];});
+ if(mx-mn<0.5){mn-=0.5;mx+=0.5;}
+ const rng=mx-mn,t0=pts[0][0],t1=pts[pts.length-1][0],ts=Math.max(1,t1-t0);
+ ctx.strokeStyle='rgba(148,163,184,.16)';ctx.lineWidth=1;
+ for(let g=0;g<=3;g++){
+  const y=padT+g*gH/3;ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(W-padR,y);ctx.stroke();
+  const val=(mx-g*rng/3).toFixed(d.metric===0?1:0);
+  ctx.fillStyle='#8b9bb4';ctx.textAlign='right';ctx.fillText(val,padL-6,y+4);
+ }
+ const xy=p=>[padL+(p[0]-t0)/ts*gW,padT+(mx-p[1])/rng*gH];
+ const gr=ctx.createLinearGradient(0,padT,0,padT+gH);
+ gr.addColorStop(0,col+'55');gr.addColorStop(1,col+'00');
+ ctx.beginPath();pts.forEach((p,i)=>{const [x,y]=xy(p);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});
+ ctx.lineTo(xy(pts[pts.length-1])[0],padT+gH);ctx.lineTo(xy(pts[0])[0],padT+gH);ctx.closePath();
+ ctx.fillStyle=gr;ctx.fill();
+ ctx.beginPath();pts.forEach((p,i)=>{const [x,y]=xy(p);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});
+ ctx.strokeStyle=col;ctx.lineWidth=2.5;ctx.stroke();
+ const lp=xy(pts[pts.length-1]);ctx.fillStyle=col;ctx.beginPath();ctx.arc(lp[0],lp[1],4,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle='#8b9bb4';ctx.textAlign='left';ctx.fillText('-'+d.hours+' ч',padL,H-7);
+ ctx.textAlign='center';ctx.fillText((d.name||'')+': '+mn.toFixed(1)+' … '+mx.toFixed(1)+' '+(d.unit||''),padL+gW/2,H-7);
+ ctx.textAlign='right';ctx.fillText('сейчас',W-padR,H-7);
+}
 const icons={'01':'☀️','02':'🌤','03':'🌥','04':'☁️','09':'🌧','10':'🌦','11':'⛈','13':'❄️','50':'🌫'};
+async function refreshSmart(){
+ try{
+  const r=await fetch('/api/smart',{cache:'no-store'});if(!r.ok)return;
+  const s=await r.json();
+  const g=el('smartgrid');g.replaceChildren();
+  (s.buttons||[]).forEach(btn=>{
+   const b=document.createElement('button');b.className='sm-btn'+(btn.on?' on':'');
+   b.style.borderTop='3px solid '+(btn.color||'#38bdf8');
+   b.textContent=btn.label||('Кнопка '+(btn.i+1));
+   b.onclick=()=>pressSmart(btn.i);
+   g.appendChild(b);
+  });
+  const ig=el('smartinfo');const infos=(s.info||[]).filter(x=>x.label);
+  if(infos.length){
+   ig.style.display='';ig.replaceChildren();
+   infos.forEach(inf=>{
+    const d=document.createElement('div');d.className='info-tile';
+    const l=document.createElement('span');l.textContent=inf.label;
+    const v=document.createElement('b');v.textContent=inf.has?(inf.val+(inf.unit?' '+inf.unit:'')):'—';
+    d.append(l,v);ig.appendChild(d);
+   });
+  }else ig.style.display='none';
+  const t=s.timer||{};
+  if(t.ringing)show('tmval','🔔 ГОТОВО!');
+  else if(t.running){const mm=String(Math.floor(t.rem_s/60)).padStart(2,'0'),ss=String(t.rem_s%60).padStart(2,'0');show('tmval','⏱ '+mm+':'+ss);}
+  else show('tmval','⏱ Таймер');
+ }catch{}
+}
 async function refresh(){
  try{
   const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error();
   const d=await r.json(),w=d.weather,h=d.sensors.home||{},m=d.sensors.main||{},u=d.display;
+  show('ver','v'+(d.version||'?'));
   const connected=u.mqtt.startsWith('подключено');
   show('mqtt',connected?'MQTT ✓':u.mqtt==='выключено'?'MQTT выкл':'MQTT …');
   el('mqtt').title=u.mqtt;el('mqtt').className=connected?'badge ok':'badge';
   synced=u.epoch>1600000000;offset=u.epoch*1000-Date.now();zone=u.zone;tick();
   if(!synced)show('date','Время не синхронизировано');
-  show('signal',u.rssi+' dBm');el('signal').className='badge ok';show('ssid',u.ssid);show('address',location.host+' • '+u.rssi+' dBm');
+  show('signal',u.rssi+' dBm');el('signal').className='badge ok';show('ssid',u.ssid);show('address',location.host+' • '+u.rssi+' dBm'+(u.wx_src?' • '+u.wx_src:''));
   el('bars').replaceChildren();for(let i=0;i<4;i++){const bar=document.createElement('i');bar.style.height=(8+3*i)+'px';bar.className=i<1+(u.rssi>-75)+(u.rssi>-67)+(u.rssi>-55)?'on':'';el('bars').append(bar)}
   Array.from(el('screens').children).forEach((b,i)=>b.classList.toggle('on',i===u.mode));
+  Array.from(el('wxthemes').children).forEach((b,i)=>b.classList.toggle('on',i===u.wx_theme));
+  if(el('uithemes'))Array.from(el('uithemes').children).forEach((b,i)=>b.classList.toggle('on',i===(u.ui_theme||0)));
+  Array.from(el('clklays').children).forEach((b,i)=>b.classList.toggle('on',i===u.clock_layout));
+  awayState=!!u.away;if(el('awaybtn')){el('awaybtn').classList.toggle('on',awayState);el('awaybtn').textContent=awayState?'☀ Вкл. экран':'🌙 Никого нет';}
+  const v4=d.v4||{};
+  if(el('dndbtn'))el('dndbtn').classList.toggle('on',!!v4.dnd);
+  if(el('redbtn'))el('redbtn').classList.toggle('on',!!v4.red_night);
+  if(el('lockbtn'))el('lockbtn').classList.toggle('on',!!v4.child_lock);
+  const v3=d.v3||{};
+  const ab=el('airbadge');
+  if(Number.isFinite(v3.aqi)||Number.isFinite(v3.co2)){
+   ab.style.display='';
+   let s='🌬';if(Number.isFinite(v3.aqi))s+=' AQI '+v3.aqi;if(Number.isFinite(v3.co2))s+=' · CO2 '+v3.co2;
+   ab.textContent=s;
+  }else ab.style.display='none';
+  const fb=el('finbadge');
+  if(Number.isFinite(v3.usd)||Number.isFinite(v3.btc)){
+   fb.style.display='';
+   let s='💱';if(Number.isFinite(v3.usd))s+=' $ '+v3.usd.toFixed(1)+'₽';if(Number.isFinite(v3.btc))s+=' · BTC $'+Math.round(v3.btc);
+   fb.textContent=s;
+  }else fb.style.display='none';
   el('brightness').disabled=false;if(document.activeElement!==el('brightness')){el('brightness').value=u.brightness;show('level',u.brightness+'%')}
   show('status','онлайн');show('temp',fmt(h.temp,'°'));show('humidity',fmt(h.humidity,'%'));show('pressure',(h.pressure_hpa||m.pressure_hpa)?fmt((h.pressure_hpa||m.pressure_hpa)*0.750062,' мм'):fmt(w.pressure_mmhg,' мм'));
   show('place','🌤 Погода · '+u.city);show('outside',fmt(w.temp,'°'));show('current','Сейчас · '+u.city+' '+fmt(w.temp,'°')+' • '+fmt(w.pressure_mmhg,' мм')+' • '+fmt(w.humidity,'%'));
+  const kb=el('kpbadge');
+  if(Number.isFinite(w.kp)){
+   kb.style.display='';const st=w.kp>=5?'буря':w.kp>=4?'возбужд.':'спокойно';
+   kb.textContent='🧲 Kp '+w.kp.toFixed(1)+' · '+st;
+   kb.style.borderColor=w.kp>=5?'rgba(248,113,113,.55)':w.kp>=4?'rgba(251,191,36,.5)':'rgba(52,211,153,.4)';
+  }else kb.style.display='none';
+  const adv=el('advice');
+  if(w.advice){adv.style.display='';adv.textContent='💡 '+w.advice;}else adv.style.display='none';
   el('forecast').replaceChildren();['Сегодня','Завтра','+2 дня'].forEach((label,i)=>{
    const day=w.days[i]||{},box=document.createElement('div');box.className='fc-day';
    for(const [cls,t] of [['d',label],['ico',icons[String(day.icon).slice(0,2)]||'—'],['tp',fmt(day.tmin,'°')+' / '+fmt(day.tmax,'°')]]){
     const row=document.createElement('div');row.className=cls;row.textContent=t;box.append(row)
    }el('forecast').append(box)
   });
+  if(el('bushost')&&document.activeElement!==el('bushost')&&u.bushost)el('bushost').value=u.bushost;
+  if(el('busport')&&document.activeElement!==el('busport')&&u.busport)el('busport').value=u.busport;
+  if(el('buscity')&&document.activeElement!==el('buscity')&&u.buscity)el('buscity').value=u.buscity;
+  renderBus(d);
  }catch{show('status','Нет связи')}
 }
 function renderBus(d){
@@ -372,5 +590,5 @@ async function saveStops(){
   setTimeout(refresh,800);
  }catch{show('busstatus','нет связи')}
 }
-refresh();setInterval(refresh,5000);setInterval(tick,1000);
+refresh();setTimeout(refreshSmart,220);setTimeout(refreshV3,480);setTimeout(refreshHist,750);setInterval(refresh,5000);setInterval(refreshSmart,3000);setInterval(refreshV3,15000);setInterval(refreshHist,30000);setInterval(tick,1000);
 </script></body></html>)HTML";

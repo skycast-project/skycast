@@ -1,4 +1,5 @@
 #include "ui_boot.h"
+#include "ui_fonts.h"
 #include "config.h"
 #include "lgfx_crowpanel.h"
 #include <math.h>
@@ -8,7 +9,6 @@
 #define F_D72 (&lgfx::fonts::DejaVu72)
 #define F_D56 (&lgfx::fonts::DejaVu56)
 #define F_D40 (&lgfx::fonts::DejaVu40)
-#define F_J28 (&lgfx::fonts::lgfxJapanGothic_28)
 
 using lgfx::textdatum_t;
 
@@ -114,10 +114,7 @@ static void bootClassic(const char* title, const char* subtitle) {
   auto drawSubtitle = [&](float a) {
     if (!subtitle || a <= 0.02f) return;
     int r = (int)(160 * a), g = (int)(170 * a), b = (int)(185 * a);
-    band.setFont(F_J28);
-    band.setTextColor(RGB16(r, g, b), 0x0000);
-    band.setTextDatum(textdatum_t::top_center);
-    band.drawString(subtitle, 400, subY);
+    sfDraw(band, SF26, subtitle, 400, subY, RGB16(r, g, b), SF_TC);
   };
 
   // 4) выплывает снизу
@@ -186,8 +183,6 @@ static void bootClassic(const char* title, const char* subtitle) {
 #ifndef SPLASH_LINE3
 #define SPLASH_LINE3 "Часы"
 #endif
-
-#define F_J32B (&lgfx::fonts::lgfxJapanGothic_32)
 
 struct Layer {
   lgfx::LGFX_Sprite* cs = nullptr;
@@ -263,10 +258,70 @@ static bool makeLayer(Layer& L, const char* text, const lgfx::IFont* f, int y,
   return true;
 }
 
-static void bootSequence(const char* title) {
-  const char* lines[2] = {SPLASH_LINE1, SPLASH_LINE3};   // без «Погода»
+// Рисует надпись сглаженным Segoe UI в цветной спрайт (градиент) и готовит частицы
+static bool makeLayerSf(Layer& L, const char* text, SfFontId fid, int y,
+                        int r0, int g0, int b0, int r1, int g1, int b1) {
+  const int w = sfTextWidth(fid, text) + 12;
+  const int h = sfLineHeight(fid) + 16;
 
-  // шрифт названия: самый крупный из влезающих
+  lgfx::LGFX_Sprite mk(&gfx);
+  mk.setPsram(true);
+  mk.setColorDepth(16);
+  if (!mk.createSprite(w, h)) return false;
+  mk.fillSprite(0);
+  sfDraw(mk, fid, text, 6, 4, TFT_WHITE, SF_TL);
+
+  L.cs = new lgfx::LGFX_Sprite(&gfx);
+  L.cs->setPsram(true);
+  L.cs->setColorDepth(16);
+  if (!L.cs->createSprite(w, h)) { freeLayer(L); return false; }
+  L.cs->fillSprite(0);
+  L.w = w; L.h = h; L.y = y; L.x = (800 - w) / 2;
+
+  const uint16_t* mb = (const uint16_t*)mk.getBuffer();
+  const bool sw = (mk.getColorDepth() == lgfx::color_depth_t::rgb565_2Byte);
+  auto covAt = [&](int xx, int yy) -> int {
+    uint16_t raw = mb[yy * w + xx];
+    if (sw) raw = (uint16_t)((raw >> 8) | (raw << 8));
+    return ((raw >> 5) & 0x3F) * 255 / 63;
+  };
+
+  int cnt = 0;
+  for (int yy = 0; yy < h; yy++) {
+    for (int xx = 0; xx < w; xx++) {
+      int cov = covAt(xx, yy);
+      if (!cov) continue;
+      float t = (float)xx / (float)w;
+      int r = (int)((r0 + (r1 - r0) * t) * cov / 255);
+      int g = (int)((g0 + (g1 - g0) * t) * cov / 255);
+      int b = (int)((b0 + (b1 - b0) * t) * cov / 255);
+      L.cs->drawPixel(xx, yy, RGB16(r, g, b));
+      if (cov > 60 && !(xx & 1) && !(yy & 1)) cnt++;
+    }
+  }
+  L.pt = (Particle*)heap_caps_malloc(sizeof(Particle) * (cnt > 0 ? cnt : 1), MALLOC_CAP_SPIRAM);
+  if (!L.pt) { freeLayer(L); return false; }
+  for (int yy = 0; yy < h; yy += 2) {
+    for (int xx = 0; xx < w; xx += 2) {
+      int cov = covAt(xx, yy);
+      if (cov <= 60 || L.np >= cnt) continue;
+      float t = (float)xx / (float)w;
+      Particle& p = L.pt[L.np++];
+      p.x = L.x + xx;
+      p.y = y + yy;
+      p.vx = p.vy = 0;
+      p.r = (uint8_t)((r0 + (r1 - r0) * t) * cov / 255);
+      p.g = (uint8_t)((g0 + (g1 - g0) * t) * cov / 255);
+      p.b = (uint8_t)((b0 + (b1 - b0) * t) * cov / 255);
+      p.delay = 0;
+    }
+  }
+  return true;
+}
+
+static void bootSequence(const char* title) {
+  const char* lines[2] = {SPLASH_LINE1, SPLASH_LINE3};
+
   const lgfx::IFont* fs[] = {F_D72, F_D56, F_D40};
   const lgfx::IFont* tf = fs[2];
   for (int i = 0; i < 3; i++) {
@@ -275,8 +330,7 @@ static void bootSequence(const char* title) {
   }
   gfx.setFont(tf);
   const int th = gfx.fontHeight() + 4;
-  gfx.setFont(F_J32B);
-  const int lh = gfx.fontHeight() + 4;
+  const int lh = sfLineHeight(SF34) + 12;
   const int pitch = lh + 10;
   int total = th + 18 + 2 * pitch - 10;
   int y0 = (480 - total) / 2;
@@ -284,11 +338,11 @@ static void bootSequence(const char* title) {
 
   Layer L[3];
   bool ok = makeLayer(L[0], title, tf, y0, 90, 200, 255, 250, 205, 90);
-  static const int C[3][6] = {{110, 190, 240, 150, 215, 255},    // Метеостанция - голубой
-                              {120, 220, 150, 190, 245, 170},    // Погода - зелёный
-                              {250, 205, 90, 255, 160, 110}};    // Часы - янтарный
+  static const int C[3][6] = {{110, 190, 240, 150, 215, 255},
+                              {120, 220, 150, 190, 245, 170},
+                              {250, 205, 90, 255, 160, 110}};
   for (int i = 0; i < 2 && ok; i++)
-    ok = makeLayer(L[i + 1], lines[i], F_J32B, y0 + th + 18 + i * pitch, C[i][0], C[i][1], C[i][2], C[i][3], C[i][4], C[i][5]);
+    ok = makeLayerSf(L[i + 1], lines[i], SF34, y0 + th + 18 + i * pitch, C[i][0], C[i][1], C[i][2], C[i][3], C[i][4], C[i][5]);
 
   lgfx::LGFX_Sprite band(&gfx);
   band.setPsram(true);
@@ -319,7 +373,7 @@ static void bootSequence(const char* title) {
   gfx.fillScreen(0);
   uint32_t next = millis();
 
-  // 1) выплывание: название, затем Метеостанция, Веб-радио, Часы
+  // 1) выплывание: название, затем Метеостанция, Часы
   const uint32_t startMs[3] = {0, 1000, 1500};
   const uint32_t durMs[3]   = {1050, 650, 650};
   const uint32_t riseTotal = 2000 + 650;
@@ -383,4 +437,256 @@ void uiBootAnim(const char* title, const char* subtitle) {
 #else
   bootClassic(title, subtitle);
 #endif
+}
+
+// ============================================================================
+//  ЭКРАНЫ WI-FI И NTP В СТИЛЕ PIXELHUB75E (800×480 HD, PSRAM СПРАЙТ)
+// ============================================================================
+static lgfx::LGFX_Sprite s_bootSpr(&gfx);
+static bool              s_bootReady = false;
+
+static bool ensureBootSpr() {
+  if (!s_bootReady) {
+    s_bootSpr.setPsram(true);
+    s_bootSpr.setColorDepth(16);
+    s_bootReady = s_bootSpr.createSprite(800, 480) != nullptr;
+  }
+  return s_bootReady;
+}
+
+void uiBootRelease() {
+  if (s_bootReady) {
+    s_bootSpr.deleteSprite();
+    s_bootReady = false;
+  }
+}
+
+static uint16_t hsv565(float hDeg, float s, float v) {
+  float h = fmodf(hDeg, 360.0f);
+  if (h < 0) h += 360.0f;
+  float c = v * s;
+  float x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f));
+  float m = v - c;
+  float r = 0, g = 0, b = 0;
+  if (h < 60)       { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else              { r = c; b = x; }
+  return RGB16((int)((r + m) * 255.0f), (int)((g + m) * 255.0f), (int)((b + m) * 255.0f));
+}
+
+static void drawBootDivider(LGFX_Sprite& s, int y, uint16_t midCol) {
+  int mr = ((midCol >> 11) & 31) * 8;
+  int mg = ((midCol >> 5) & 63) * 4;
+  int mb = (midCol & 31) * 8;
+  for (int x = 60; x < 740; x++) {
+    float k = 1.0f - fabsf((float)(x - 400)) / 340.0f;
+    k = 0.15f + 0.85f * k * k;
+    uint16_t c = RGB16((int)(mr * k), (int)(mg * k), (int)(mb * k));
+    s.drawPixel(x, y, c);
+    s.drawPixel(x, y + 1, c);
+  }
+}
+
+static void drawWifiArcsHD(LGFX_Sprite& s, int cx, int dotY, float scale, uint16_t cArc, uint16_t cDot,
+                           int activeMask, bool crossed) {
+  const int radii[3] = {(int)(36 * scale), (int)(66 * scale), (int)(96 * scale)};
+  const int thick = max(4, (int)(10 * scale));
+  for (int i = 0; i < 3; i++) {
+    bool lit = (activeMask & (1 << i)) != 0;
+    uint16_t col = lit ? cArc : RGB16(24, 38, 56);
+    s.fillArc(cx, dotY, radii[i], radii[i] - thick, 224, 316, col);
+    // Скруглённые концы дуг
+    for (int side = 0; side < 2; side++) {
+      float a = (side == 0 ? 224.0f : 316.0f) * 0.0174533f;
+      int rm = radii[i] - thick / 2;
+      s.fillCircle(cx + (int)lroundf(cosf(a) * rm), dotY + (int)lroundf(sinf(a) * rm), thick / 2, col);
+    }
+  }
+  s.fillCircle(cx, dotY, max(5, (int)(11 * scale)), cDot);
+  if (crossed) {
+    int r = (int)(86 * scale);
+    for (int t = -6; t <= 6; t++) {
+      s.drawLine(cx - r + t, dotY - r - 12, cx + r + t, dotY + 14, 0x0000);
+    }
+    for (int t = -3; t <= 3; t++) {
+      s.drawLine(cx - r + t, dotY - r - 12, cx + r + t, dotY + 14, RGB16(255, 66, 62));
+    }
+  }
+}
+
+// Рисует текст сглаженным шрифтом ui_fonts с бегущей радугой по каждому пикселю (как на PixelHub75E!)
+static void drawRainbowTextHD(LGFX_Sprite& dst, SfFontId fid, const char* text, int cx, int cy, float phaseDeg) {
+  int tw = sfTextWidth(fid, text) + 16;
+  int th = sfLineHeight(fid) + 16;
+  if (tw > 780) tw = 780;
+  lgfx::LGFX_Sprite mk(&gfx);
+  mk.setPsram(true);
+  mk.setColorDepth(16);
+  if (!mk.createSprite(tw, th)) {
+    sfDraw(dst, fid, text, cx, cy, hsv565(phaseDeg, 0.85f, 1.0f), SF_MC);
+    return;
+  }
+  mk.fillSprite(0);
+  sfDraw(mk, fid, text, tw / 2, th / 2, TFT_WHITE, SF_MC);
+  const uint16_t* mb = (const uint16_t*)mk.getBuffer();
+  const int ox = cx - tw / 2;
+  const int oy = cy - th / 2;
+  for (int y = 0; y < th; y++) {
+    int dy = oy + y;
+    if (dy < 0 || dy >= 480) continue;
+    for (int x = 0; x < tw; x++) {
+      uint16_t raw = mb[y * tw + x];
+      if (!raw) continue;
+      uint16_t sw = (uint16_t)((raw >> 8) | (raw << 8));
+      uint8_t cov = (uint8_t)(((sw >> 5) & 0x3F) * 255 / 63);
+      if (cov < 20) continue;
+      int dx = ox + x;
+      if (dx < 0 || dx >= 800) continue;
+      float hue = fmodf(phaseDeg + (float)dx * 0.48f + (float)dy * 0.22f, 360.0f);
+      uint16_t rc = hsv565(hue, 0.82f, (float)cov / 255.0f);
+      dst.drawPixel(dx, dy, rc);
+    }
+  }
+  mk.deleteSprite();
+}
+
+void uiBootWifiConnecting(uint32_t elapsedMs, const char* ssid) {
+  if (!ensureBootSpr()) return;
+  s_bootSpr.fillScreen(0x0000);
+
+  // Анимированные дуги поиска (волна 0 -> 1 -> 2 -> 3 -> улыбка свечения)
+  int step = (int)((elapsedMs / 220UL) % 5UL);
+  int mask = (step == 0) ? 0 : (step == 1 ? 1 : (step == 2 ? 3 : 7));
+  float glow = 0.55f + 0.45f * sinf((float)elapsedMs / 320.0f);
+  uint16_t arcCol = (step == 4) ? RGB16(68, 255, 200) : RGB16(42, 212, 255);
+  sfFillRadialGlow(s_bootSpr, 400, 198, 125, arcCol, (uint8_t)(40 + glow * 55));
+  drawWifiArcsHD(s_bootSpr, 400, 244, 1.35f, arcCol, RGB16(140, 245, 255), mask, false);
+
+  sfDraw(s_bootSpr, SF26, "Подключение к Wi-Fi", 400, 302, RGB16(160, 212, 248), SF_MC);
+  if (ssid && ssid[0]) {
+    sfDrawFit(s_bootSpr, ssid, 400, 352, 700, TFT_WHITE, SF_MC, SF34, SF26, SF20);
+  }
+
+  // Бегущая световая полоска сканирования внизу (как в PixelHub75E)
+  const int bx = 140, by = 414, bw = 520, bh = 10;
+  s_bootSpr.fillRoundRect(bx, by, bw, bh, 5, RGB16(15, 34, 54));
+  float pos = sinf((float)elapsedMs / 460.0f) * 0.5f + 0.5f;
+  const int cw = 150;
+  int cx = bx + (int)lroundf(pos * (bw - cw));
+  sfFillGradHBar(s_bootSpr, cx, by, cw, bh, 5, RGB16(36, 185, 255), RGB16(96, 245, 220));
+
+  gfxPushSpriteDiff(s_bootSpr);
+}
+
+void uiBootWifiConnected(const char* ip, const char* ssid, int rssi, uint32_t holdMs) {
+  if (!ensureBootSpr()) return;
+  uint32_t t0 = millis();
+  int bars = rssi > -58 ? 4 : rssi > -68 ? 3 : rssi > -78 ? 2 : rssi > -88 ? 1 : 0;
+
+  while (true) {
+    uint32_t el = (uint32_t)(millis() - t0);
+    s_bootSpr.fillScreen(0x0000);
+
+    // Шапка: Wi-Fi бейдж + «Wi-Fi ОК» + 4 столбика RSSI (точно как в PixelHub75E)
+    drawWifiArcsHD(s_bootSpr, 96, 98, 0.58f, RGB16(42, 232, 142), RGB16(125, 255, 192), 7, false);
+    sfDraw(s_bootSpr, SF34, "Wi-Fi ОК", 400, 74, RGB16(61, 242, 156), SF_MC);
+
+    for (int i = 0; i < 4; i++) {
+      int bh = 16 + i * 13;
+      uint16_t col = (i < bars) ? (i >= 2 ? RGB16(52, 240, 154) : RGB16(34, 199, 122))
+                                : RGB16(26, 40, 52);
+      s_bootSpr.fillRoundRect(654 + i * 24, 102 - bh, 16, bh, 4, col);
+    }
+
+    drawBootDivider(s_bootSpr, 126, RGB16(36, 216, 138));
+
+    // Крупный радужный переливающийся IP-адрес по центру!
+    float phase = fmodf((float)el * 0.14f, 360.0f);
+    drawRainbowTextHD(s_bootSpr, SF68, (ip && ip[0]) ? ip : "0.0.0.0", 400, 246, phase);
+
+    // Имя сети и реальный уровень сигнала
+    char sub[80];
+    if (ssid && ssid[0]) snprintf(sub, sizeof(sub), "%s   •   %d дБм", ssid, rssi);
+    else                 snprintf(sub, sizeof(sub), "Сигнал Wi-Fi: %d дБм", rssi);
+    sfDrawFit(s_bootSpr, sub, 400, 356, 720, RGB16(140, 179, 208), SF_MC, SF26, SF20, SF15);
+
+    // Полоса обратного отсчёта 5 секунд
+    float rem = holdMs ? constrain(1.0f - (float)el / (float)holdMs, 0.0f, 1.0f) : 1.0f;
+    s_bootSpr.fillRoundRect(110, 422, 580, 10, 5, RGB16(17, 37, 32));
+    int fw = max(8, (int)lroundf(580.0f * rem));
+    s_bootSpr.fillRoundRect(110, 422, fw, 10, 5, RGB16(42, 232, 142));
+
+    gfxPushSpriteDiff(s_bootSpr);
+
+    // Возможность пропустить 5-секундную паузу касанием
+    int32_t tx = 0, ty = 0;
+    if (el >= holdMs || (el > 600UL && gfx.getTouch(&tx, &ty))) break;
+    delay(45);
+  }
+}
+
+void uiBootWifiPortal(const char* apSsid, const char* apIp, uint32_t elapsedMs) {
+  if (!ensureBootSpr()) return;
+  s_bootSpr.fillScreen(0x0000);
+
+  float pulse = 0.65f + 0.35f * sinf((float)elapsedMs / 320.0f);
+  uint16_t redCol = RGB16(255, (int)(58 + pulse * 30.0f), (int)(54 + pulse * 24.0f));
+
+  drawWifiArcsHD(s_bootSpr, 96, 102, 0.58f, RGB16(135, 42, 42), RGB16(204, 58, 58), 7, true);
+  sfDraw(s_bootSpr, SF34, "Нет Wi-Fi", 400, 74, redCol, SF_MC);
+  s_bootSpr.drawRoundRect(666, 48, 86, 48, 12, RGB16(255, 180, 59));
+  sfDraw(s_bootSpr, SF26, "AP", 709, 72, RGB16(255, 204, 102), SF_MC);
+
+  drawBootDivider(s_bootSpr, 126, RGB16(255, 94, 74));
+
+  float phase = fmodf((float)elapsedMs * 0.12f, 360.0f);
+  drawRainbowTextHD(s_bootSpr, SF34, (apSsid && apSsid[0]) ? apSsid : "CrowPanel-Weather", 400, 212, phase);
+
+  char url[64]; snprintf(url, sizeof(url), "http://%s", (apIp && apIp[0]) ? apIp : "192.168.4.1");
+  sfDraw(s_bootSpr, SF34, url, 400, 304, RGB16(88, 228, 255), SF_MC);
+  sfDraw(s_bootSpr, SF20, "Подключитесь к этой сети Wi-Fi для настройки станции", 400, 386, RGB16(170, 184, 204), SF_MC);
+
+  gfxPushSpriteDiff(s_bootSpr);
+}
+
+void uiBootNtpSync(const char* ip, const char* statusText, uint32_t elapsedMs) {
+  if (!ensureBootSpr()) return;
+  s_bootSpr.fillScreen(0x0000);
+
+  // Анимированный оранжевый циферблат слева (как в PixelHub75E drawNoTime)
+  const int cx = 190, cy = 200, r = 82;
+  sfFillRadialGlow(s_bootSpr, cx, cy, r + 24, RGB16(255, 156, 59), 48);
+  s_bootSpr.fillCircle(cx, cy, r, RGB16(14, 18, 28));
+  s_bootSpr.drawCircle(cx, cy, r, RGB16(255, 156, 59));
+  s_bootSpr.drawCircle(cx, cy, r - 1, RGB16(255, 156, 59));
+  s_bootSpr.drawCircle(cx, cy, r - 2, RGB16(180, 108, 42));
+  for (int i = 0; i < 12; i++) {
+    float a = i * 0.523599f;
+    s_bootSpr.drawLine(cx + (int)(cosf(a) * (r - 14)), cy + (int)(sinf(a) * (r - 14)),
+                       cx + (int)(cosf(a) * (r - 5)),  cy + (int)(sinf(a) * (r - 5)), RGB16(180, 120, 56));
+  }
+  float a1 = fmodf((float)elapsedMs / 350.0f, 6.283185f) - 1.570796f;
+  float a2 = fmodf((float)elapsedMs / 1900.0f, 6.283185f) - 1.570796f;
+  for (int t = -2; t <= 2; t++) {
+    s_bootSpr.drawLine(cx, cy + t, cx + (int)(cosf(a1) * 56), cy + (int)(sinf(a1) * 56) + t, RGB16(255, 224, 176));
+    s_bootSpr.drawLine(cx + t, cy, cx + (int)(cosf(a2) * 38) + t, cy + (int)(sinf(a2) * 38), RGB16(255, 122, 56));
+  }
+  s_bootSpr.fillCircle(cx, cy, 7, TFT_WHITE);
+
+  // Справа текст синхронизации
+  sfDraw(s_bootSpr, SF34, "Синхронизация", 316, 154, RGB16(255, 146, 72), SF_ML);
+  static const char* const DOTS[3] = {"Жду NTP / HTTP.", "Жду NTP / HTTP..", "Жду NTP / HTTP..."};
+  sfDraw(s_bootSpr, SF26, DOTS[(elapsedMs / 400UL) % 3], 316, 212, RGB16(210, 226, 244), SF_ML);
+  if (statusText && statusText[0]) {
+    sfDrawFit(s_bootSpr, statusText, 316, 260, 440, RGB16(148, 163, 184), SF_ML, SF20, SF15, SF12);
+  }
+
+  drawBootDivider(s_bootSpr, 344, RGB16(60, 123, 166));
+  s_bootSpr.fillCircle(284, 404, 8, RGB16(52, 240, 154));
+  sfDraw(s_bootSpr, SF26, (ip && ip[0]) ? ip : "—", 310, 404, RGB16(90, 216, 255), SF_ML);
+
+  gfxPushSpriteDiff(s_bootSpr);
 }

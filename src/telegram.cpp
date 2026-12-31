@@ -1,8 +1,17 @@
 #include "telegram.h"
+#include "web_psram.h"
+#include "config.h"
+#include "backup.h"
+#include "extra_data.h"
+#include "v4_data.h"
 #include "integrations.h"
+#include "lgfx_crowpanel.h"
+#include "net_worker.h"
 #include "sensors.h"
 #include "settings.h"
+#include "transport.h"
 #include "wsensors.h"
+#include <esp_heap_caps.h>
 
 #include <Preferences.h>
 #include <WiFi.h>
@@ -19,8 +28,8 @@
 #define TG_NS         "telegram"     // пространство NVS (до 15 символов)
 #define TG_QUEUE      6              // сообщений в очереди
 #define TG_TEXT_MAX   3500           // лимит Telegram 4096, оставляем запас
-#define TG_POLL_MS    2000UL         // как часто спрашивать команды (как в примере FastBot - часто)
-#define TG_TASK_STACK 16384          // TLS-рукопожатию нужен запас стека
+#define TG_POLL_MS    1000UL         // пауза между long-poll запросами getUpdates (timeout=10 с)
+#define TG_TASK_STACK 11264          // во внутренней DRAM (PSRAM-стек вызывает мерцание RGB-экрана!)
 
 // ------------------------------------------------------------
 // Состояние
@@ -47,11 +56,15 @@ static int64_t  g_lastUpdate = 0;
 
 // Диагностика: без неё "ничего не приходит" невозможно отличить от "ничего не отправлялось"
 static bool     g_taskOk = false;      // задача создана
+static bool     g_tgStackInDram = false; // стек в DRAM (без PSRAM-конфликта с RGB LCD)
 static bool     g_needCommands = true; // нужно зарегистрировать список команд в Telegram
 static int      g_lastCode = 0;        // последний HTTP-код от Telegram
 static String   g_lastResp;            // начало последнего ответа
 static String   g_botName;             // @имя бота после проверки getMe
 static volatile bool g_checkBot = false;
+static volatile bool g_shotPending = false;
+static volatile bool g_backupPending = false;
+static volatile bool g_tgSavePending = false;
 static uint32_t g_rebootAskedAt = 0;   // когда запрошено подтверждение перезагрузки (millis)
 
 // Мьютекс с автоматическим захватом/освобождением
@@ -108,23 +121,33 @@ static void loadCfg() {
   g_cfg.sendSensors = p.getBool("sen", false);
   g_cfg.sensorMin   = p.getInt("senmin", 30);
   g_cfg.sensorKeys  = p.getString("senkeys", "");
+  g_cfg.alertFrost       = p.getBool("afrost", false);
+  g_cfg.alertPresDrop    = p.getBool("apres", false);
+  g_cfg.alertSensOffline = p.getBool("aoff", false);
+  g_cfg.alertTempLo      = p.getFloat("atlo", -99.0f);
+  g_cfg.alertTempHi      = p.getFloat("athi", 99.0f);
   p.end();
   sanitizeCfg(g_cfg);
 }
 
-static void saveCfg() {
+static void saveCfgNow(const TelegramConfig& c) {
   Preferences p;
   if (!p.begin(TG_NS, false)) return;
-  p.putBool("en", g_cfg.enabled);
-  p.putBool("boot", g_cfg.onBoot);
-  p.putBool("alarm", g_cfg.onAlarm);
-  p.putBool("cmd", g_cfg.commands);
-  p.putInt("stmin", g_cfg.statusMin);
-  p.putString("token", g_cfg.token);
-  p.putString("chat", g_cfg.chat);
-  p.putBool("sen", g_cfg.sendSensors);
-  p.putInt("senmin", g_cfg.sensorMin);
-  p.putString("senkeys", g_cfg.sensorKeys);
+  p.putBool("en", c.enabled);
+  p.putBool("boot", c.onBoot);
+  p.putBool("alarm", c.onAlarm);
+  p.putBool("cmd", c.commands);
+  p.putInt("stmin", c.statusMin);
+  p.putString("token", c.token);
+  p.putString("chat", c.chat);
+  p.putBool("sen", c.sendSensors);
+  p.putInt("senmin", c.sensorMin);
+  p.putString("senkeys", c.sensorKeys);
+  p.putBool("afrost", c.alertFrost);
+  p.putBool("apres", c.alertPresDrop);
+  p.putBool("aoff", c.alertSensOffline);
+  p.putFloat("atlo", c.alertTempLo);
+  p.putFloat("athi", c.alertTempHi);
   p.end();
 }
 
@@ -146,8 +169,55 @@ void telegramSetConfig(const TelegramConfig& in) {
     g_cfg = in;
     sanitizeCfg(g_cfg);
   }
-  saveCfg();
-  Serial.printf("Telegram: %s, чат '%s'\n", g_cfg.enabled ? "включён" : "выключен", g_cfg.chat.c_str());
+  g_tgSavePending = true;
+  Serial.printf("Telegram: %s, чат '%s'\n", in.enabled ? "включён" : "выключен", in.chat.c_str());
+}
+
+void telegramFlushIfNeeded() {
+  if (!g_tgSavePending) return;
+  g_tgSavePending = false;
+  TelegramConfig snap = telegramGetConfig();
+  saveCfgNow(snap);
+}
+
+void telegramExportJson(JsonObject out) {
+  TelegramConfig c = telegramGetConfig();
+  out["enabled"] = c.enabled;
+  out["onBoot"] = c.onBoot;
+  out["onAlarm"] = c.onAlarm;
+  out["commands"] = c.commands;
+  out["statusMin"] = c.statusMin;
+  out["token"] = c.token;
+  out["chat"] = c.chat;
+  out["sendSensors"] = c.sendSensors;
+  out["sensorMin"] = c.sensorMin;
+  out["sensorKeys"] = c.sensorKeys;
+  out["alertFrost"] = c.alertFrost;
+  out["alertPresDrop"] = c.alertPresDrop;
+  out["alertSensOffline"] = c.alertSensOffline;
+  out["alertTempLo"] = c.alertTempLo;
+  out["alertTempHi"] = c.alertTempHi;
+}
+
+void telegramImportJson(JsonObjectConst in) {
+  if (in.isNull()) return;
+  TelegramConfig c = telegramGetConfig();
+  if (!in["enabled"].isNull()) c.enabled = in["enabled"].as<bool>();
+  if (!in["onBoot"].isNull()) c.onBoot = in["onBoot"].as<bool>();
+  if (!in["onAlarm"].isNull()) c.onAlarm = in["onAlarm"].as<bool>();
+  if (!in["commands"].isNull()) c.commands = in["commands"].as<bool>();
+  if (!in["statusMin"].isNull()) c.statusMin = in["statusMin"].as<int>();
+  if (!in["token"].isNull()) c.token = in["token"] | "";
+  if (!in["chat"].isNull()) c.chat = in["chat"] | "";
+  if (!in["sendSensors"].isNull()) c.sendSensors = in["sendSensors"].as<bool>();
+  if (!in["sensorMin"].isNull()) c.sensorMin = in["sensorMin"].as<int>();
+  if (!in["sensorKeys"].isNull()) c.sensorKeys = in["sensorKeys"] | "";
+  if (!in["alertFrost"].isNull()) c.alertFrost = in["alertFrost"].as<bool>();
+  if (!in["alertPresDrop"].isNull()) c.alertPresDrop = in["alertPresDrop"].as<bool>();
+  if (!in["alertSensOffline"].isNull()) c.alertSensOffline = in["alertSensOffline"].as<bool>();
+  if (!in["alertTempLo"].isNull()) c.alertTempLo = in["alertTempLo"].as<float>();
+  if (!in["alertTempHi"].isNull()) c.alertTempHi = in["alertTempHi"].as<float>();
+  telegramSetConfig(c);
 }
 
 void telegramSetWeather(const Weather& w) {
@@ -179,12 +249,20 @@ void telegramSend(const String& text, bool withMenu) {
   g_qCount++;
 }
 
+void telegramRequestShot() {
+  g_shotPending = true;
+}
+
+void telegramRequestBackup() {
+  g_backupPending = true;
+}
+
 // ------------------------------------------------------------
 // Тексты сообщений
 // ------------------------------------------------------------
 static String fmtNow() {
   tm t;
-  if (!getLocalTime(&t, 0)) return String("--:--");
+  if (!localTimeNow(&t)) return String("--:--");
   char b[40];
   strftime(b, sizeof(b), "%d.%m %H:%M", &t);
   return String(b);
@@ -221,6 +299,24 @@ static String weatherText(bool withForecast) {
     snprintf(b, sizeof(b), "Ветер %.1f м/с, влажность %d %%\nДавление %d мм рт. ст.",
              (double)c.wind, c.humidity, c.pressureMmHg);
     o += "\n" + String(b);
+    if (c.windGust > c.wind + 2.0f) {
+      snprintf(b, sizeof(b), "Порывы до %.1f м/с", (double)c.windGust);
+      o += "\n" + String(b);
+    }
+    char adv[128];
+    weatherAdviceRu(w, c.temp, c.humidity, adv, sizeof(adv));
+    if (adv[0]) o += "\n💡 " + String(adv);
+  }
+  {
+    float kp = 0.0f, kh[8]; int kn = 0;
+    if (netWorkerGetKp(kp, kh, kn)) {
+      const char* lvl = kp >= 7.0f ? "сильная буря G3+" :
+                        kp >= 6.0f ? "буря G2" :
+                        kp >= 5.0f ? "магнитная буря G1" :
+                        kp >= 4.0f ? "возбуждённо" : "спокойно";
+      snprintf(b, sizeof(b), "\n🧲 Геомагн. Kp %.1f (%s)", (double)kp, lvl);
+      o += b;
+    }
   }
   if (withForecast && w.dayCount > 0) {
     static const char* const WD[7] = {"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
@@ -280,6 +376,122 @@ static String externalSensorsText() {
   return "Датчики • " + fmtNow() + "\n" + out;
 }
 
+static String roomsText() {
+  String out = "🏠 Все комнаты и датчики • " + fmtNow();
+  int shown = 0;
+  char b[160];
+
+  if (detectedSensor != SensorType::NONE && sensorFresh()) {
+    out += "\n• Станция (локальный):";
+    if (isfinite(homeTemp)) { snprintf(b, sizeof(b), " %+.1f °C", (double)homeTemp); out += b; }
+    if (detectedSensor != SensorType::BMP280 && isfinite(homeHumidity)) {
+      snprintf(b, sizeof(b), ", %d %%", (int)lroundf(homeHumidity)); out += b;
+    }
+    if (isfinite(homePressure)) {
+      snprintf(b, sizeof(b), ", %d мм", (int)lroundf(homePressure * 0.750062f)); out += b;
+    }
+    shown++;
+  }
+
+  int staleMin = wsensorsStaleMin();
+  uint32_t staleMs = staleMin > 0 ? (uint32_t)staleMin * 60000UL : 0;
+  int total = wsensorsCount();
+  for (int i = 0; i < total; i++) {
+    String key, label;
+    if (!wsensorsInfo(i, key, label)) continue;
+    float t = NAN, h = NAN, p = NAN, battV = NAN;
+    uint32_t age = 0;
+    int rssi = 0;
+    if (!wsensorsValues(i, t, h, p, age) || age == 0) continue;
+    wsensorsExtra(i, battV, rssi);
+    bool stale = (staleMs && age > staleMs);
+
+    String part = "\n• " + (label.length() ? label : key) + ":";
+    if (isfinite(t)) { snprintf(b, sizeof(b), " %+.1f °C", (double)t); part += b; }
+    if (isfinite(h)) { snprintf(b, sizeof(b), ", %d %%", (int)lroundf(h)); part += b; }
+    if (isfinite(p)) { snprintf(b, sizeof(b), ", %d мм", (int)lroundf(p * 0.750062f)); part += b; }
+    if (isfinite(t)) {
+      const char* cf = (t >= 26.0f) ? "жарко" : (t < 19.0f) ? "прохладно"
+                     : (isfinite(h) && h < 30.0f) ? "сухо"
+                     : (isfinite(h) && h > 68.0f) ? "влажно" : "комфорт";
+      part += " ["; part += cf; part += "]";
+    }
+    if (isfinite(battV) && battV > 0.5f) { snprintf(b, sizeof(b), " 🔋%.2fV", (double)battV); part += b; }
+    if (rssi < 0) { snprintf(b, sizeof(b), " %ddBm", rssi); part += b; }
+    if (stale) { snprintf(b, sizeof(b), " ⚠ %luм", (unsigned long)(age / 60000UL)); part += b; }
+    out += part;
+    shown++;
+  }
+
+  if (shown == 0) return "Нет активных датчиков (локальных или Wi-Fi).";
+  return out;
+}
+
+static String astroText() {
+  Weather w;
+  bool have;
+  {
+    Lock l(g_wxMux);
+    w = g_wx;
+    have = g_wxSet;
+  }
+  String o = "🌌 Астрономия и геомагнетизм • " + fmtNow();
+  char b[160];
+
+  time_t now = time(nullptr);
+  if (now > 1600000000L) {
+    const double synodic = 29.530588853;
+    double days = (double)(now - 947182440L) / 86400.0;
+    double phase = fmod(days / synodic, 1.0);
+    if (phase < 0) phase += 1.0;
+    int illum = (int)((1.0 - cos(2.0 * M_PI * phase)) * 50.0 + 0.5);
+    const char* pn = (phase < 0.03 || phase > 0.97) ? "Новолуние"
+                   : (phase < 0.22) ? "Растущий серп"
+                   : (phase < 0.28) ? "Первая четверть"
+                   : (phase < 0.47) ? "Растущая Луна"
+                   : (phase < 0.53) ? "Полнолуние"
+                   : (phase < 0.72) ? "Убывающая Луна"
+                   : (phase < 0.78) ? "Последняя четверть" : "Убывающий серп";
+    snprintf(b, sizeof(b), "\n🌙 Луна: %s (%d%%)", pn, illum);
+    o += b;
+  }
+
+  if (have && w.hasCur && w.cur.sunrise > 0 && w.cur.sunset > w.cur.sunrise) {
+    tm sr{}, ss{};
+    localtime_r(&w.cur.sunrise, &sr);
+    localtime_r(&w.cur.sunset, &ss);
+    int dlMin = (int)((w.cur.sunset - w.cur.sunrise) / 60);
+    snprintf(b, sizeof(b), "\n☀ Восход %02d:%02d • Закат %02d:%02d\n⏳ Световой день: %d ч %02d мин",
+             sr.tm_hour, sr.tm_min, ss.tm_hour, ss.tm_min, dlMin / 60, dlMin % 60);
+    o += b;
+    int delta = weatherDaylightDeltaMin(g_set.lat, sr.tm_yday);
+    if (delta != 0) {
+      snprintf(b, sizeof(b), " (%+d мин к вчера)", delta);
+      o += b;
+    }
+  }
+
+  float kp = 0.0f, kh[8]; int kn = 0;
+  if (netWorkerGetKp(kp, kh, kn)) {
+    const char* lvl = kp >= 8.0f ? "экстремальная буря G4-G5" :
+                      kp >= 7.0f ? "сильная буря G3" :
+                      kp >= 6.0f ? "умеренная буря G2" :
+                      kp >= 5.0f ? "слабая буря G1" :
+                      kp >= 4.0f ? "возбуждённая магнитосфера" : "спокойно";
+    snprintf(b, sizeof(b), "\n🧲 NOAA Kp-индекс: %.1f — %s", (double)kp, lvl);
+    o += b;
+  } else {
+    o += "\n🧲 NOAA Kp-индекс: ожидается обновление";
+  }
+
+  if (have && w.hasCur) {
+    char adv[128];
+    weatherAdviceRu(w, w.cur.temp, w.cur.humidity, adv, sizeof(adv));
+    if (adv[0]) o += "\n💡 " + String(adv);
+  }
+  return o;
+}
+
 static String netText() {
   char b[200];
   snprintf(b, sizeof(b), "IP: %s\nWi-Fi: %d дБм\nАптайм: %s\nСвободно памяти: %u КБ",
@@ -289,19 +501,39 @@ static String netText() {
 }
 
 static String helpText() {
-  return String("Станция SKYCAST на связи.\n\n"
+  return String("Станция SKYCAST v" FW_VERSION " на связи.\n\n"
                 "/status — всё сразу: время, погода, датчики, сеть\n"
-                "/weather — погода и прогноз\n"
-                "/temp — комнатный датчик и датчики по Wi-Fi\n"
-                "/sensors — внешние датчики, выбранные для отправки\n"
+                "/weather — погода, совет и Kp-индекс\n"
+                "/shot — живой скриншот экрана станции\n"
+                "/brief — утренняя/дневная сводка (погода + воздух + дела)\n"
+                "/todo [текст | done N | clear | pin текст] — дела и заметка\n"
+                "/buy <товар1, товар2> — добавить в семейный список покупок\n"
+                "/shop [clear] — показать/очистить список покупок\n"
+                "/note <текст | clear> — повесить семейный стикер на экран\n"
+                "/dnd [on|off] — режим «Не беспокоить»\n"
+                "/lock [on|off] — защита от детей (блокировка тачскрина)\n"
+                "/backup — получить полный JSON-бэкап всех настроек файлом\n"
+                "/air — качество воздуха (AQI, PM2.5, УФ, CO2) и барометр\n"
+                "/away [on|off] — режим «Никого нет дома» (гасит экран)\n"
+                "/bright <5..100> — задать яркость экрана\n"
+                "/rooms — все комнаты и датчики\n"
+                "/astro — Луна, световой день и Kp-индекс\n"
+                "/temp — датчики по Wi-Fi\n"
+                "/sensors — подробная сводка датчиков\n"
+                "/bus — ближайшие автобусы\n"
+                "/screen [main|home|smart|rooms|hourly|calendar|alarms|media|photo|notes|air|cam|lamp|net|radar|plan|habits|finance|qr|doodle|focus|clock|clock_wx|clock_pro|bus|info]\n"
+                "/say <текст> — показать крупное сообщение на экране станции\n"
+                "/timer <мин> — запустить кухонный таймер (0 — остановить)\n"
+                "/alerts — состояние умных уведомлений\n"
+                "/menu — кнопки управления\n"
                 "/ip — адрес, Wi-Fi, аптайм, память\n"
-                "/reboot — перезагрузить станцию (нужно подтверждение /reboot yes)\n"
+                "/reboot — перезагрузить станцию (/reboot yes)\n"
                 "/help — эта справка");
 }
 
 static String statusText() {
-  return "SKYCAST • " + fmtNow() + "\n\n" + weatherText(false) + "\n\n" + sensorsText() + "\n\n" + netText() +
-         "\nПрошивка: " + String(__DATE__) + " " + String(__TIME__);
+  return "SKYCAST v" FW_VERSION " • " + fmtNow() + "\n\n" + weatherText(false) + sensorsText() + "\n\n" + netText() +
+         "\nСборка: " + String(__DATE__) + " " + String(__TIME__);
 }
 
 // ------------------------------------------------------------
@@ -331,6 +563,11 @@ static WiFiClientSecure& tlsClient() {
   return g_tls;
 }
 
+static void tlsReset() {
+  g_tls.stop();
+  g_tlsReady = false;
+}
+
 static String apiUrl(const String& token, const char* method) {
   return String("https://api.telegram.org/bot") + token + "/" + method;
 }
@@ -348,9 +585,14 @@ static String apiDesc(const String& resp) {
 static String menuMarkup() {
   return String("{\"inline_keyboard\":["
                 "[{\"text\":\"Статус\",\"callback_data\":\"st\"},{\"text\":\"Погода\",\"callback_data\":\"wx\"}],"
-                "[{\"text\":\"Датчики\",\"callback_data\":\"sn\"},{\"text\":\"Сеть и IP\",\"callback_data\":\"ip\"}],"
+                "[{\"text\":\"📷 Скриншот\",\"callback_data\":\"shot\"},{\"text\":\"🛒 Покупки\",\"callback_data\":\"shop\"}],"
+                "[{\"text\":\"📋 Дела\",\"callback_data\":\"todo\"},{\"text\":\"💾 Бэкап JSON\",\"callback_data\":\"bk\"}],"
+                "[{\"text\":\"🌬 Воздух/УФ\",\"callback_data\":\"air\"},{\"text\":\"🌡 Комнаты\",\"callback_data\":\"rm\"}],"
+                "[{\"text\":\"🌌 Астро / Kp\",\"callback_data\":\"ast\"},{\"text\":\"🚌 Автобусы\",\"callback_data\":\"bus\"}],"
+                "[{\"text\":\"🏡 Умный дом\",\"callback_data\":\"scr_smart\"},{\"text\":\"🖼 След. экран\",\"callback_data\":\"scr_next\"}],"
+                "[{\"text\":\"🌙 Никого нет\",\"callback_data\":\"away\"},{\"text\":\"☀ Сводка\",\"callback_data\":\"brief\"}],"
                 "[{\"text\":\"Яркость -10%\",\"callback_data\":\"bl-\"},{\"text\":\"Яркость +10%\",\"callback_data\":\"bl+\"}],"
-                "[{\"text\":\"Перезагрузить\",\"callback_data\":\"rb\"}]]}");
+                "[{\"text\":\"Сеть и IP\",\"callback_data\":\"ip\"},{\"text\":\"Перезагрузить\",\"callback_data\":\"rb\"}]]}");
 }
 static String rebootMarkup() {
   return String("{\"inline_keyboard\":[[{\"text\":\"Да, перезагрузить\",\"callback_data\":\"rby\"},"
@@ -379,19 +621,27 @@ static bool sendNow(const String& token, const String& chat, const String& text,
   int code = 0;
   String resp;
   for (int attempt = 0; attempt < 3; attempt++) {
+    netTlsLock();
     HTTPClient http;
     http.setConnectTimeout(8000);
     http.setTimeout(12000);
     http.setReuse(true);
-    if (!http.begin(tlsClient(), apiUrl(token, "sendMessage"))) { noteErr("не удалось начать запрос"); return false; }
+    if (!http.begin(tlsClient(), apiUrl(token, "sendMessage"))) {
+      tlsReset();
+      netTlsUnlock();
+      noteErr("не удалось начать запрос");
+      return false;
+    }
     http.addHeader("Content-Type", "application/json");
 
     code = http.POST(body);
     if (code > 0) resp = http.getString();
     http.end();
+    if (code < 0) tlsReset();
+    netTlsUnlock();
     if (code > 0) break;
     Serial.printf("Telegram: попытка %d не удалась (%d), повтор\n", attempt + 1, code);
-    vTaskDelay(pdMS_TO_TICKS(400));
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 
   {
@@ -419,22 +669,214 @@ static bool sendNow(const String& token, const String& chat, const String& text,
   return false;
 }
 
+// Потоковая отправка живого 400×240 BMP-скриншота экрана в Telegram через sendDocument (288 КБ, ~2 КБ буфер)
+static bool sendScreenshotNow(const String& token, const String& chat) {
+  static constexpr int kW = 400, kH = 240;
+  static constexpr uint32_t kRowBytes = kW * 3; // 1200 (кратно 4)
+  static constexpr uint32_t kImgBytes = kRowBytes * kH;
+  static constexpr uint32_t kBmpSize  = 54 + kImgBytes;
+
+  lgfx::rgb565_t* line565 = (lgfx::rgb565_t*)heap_caps_malloc(800 * sizeof(lgfx::rgb565_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  uint8_t*        rowBgr  = (uint8_t*)heap_caps_malloc(kRowBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!line565) line565 = (lgfx::rgb565_t*)malloc(800 * sizeof(lgfx::rgb565_t));
+  if (!rowBgr)  rowBgr  = (uint8_t*)malloc(kRowBytes);
+  if (!line565 || !rowBgr) {
+    if (line565) free(line565);
+    if (rowBgr)  free(rowBgr);
+    noteErr("shot: мало памяти");
+    return false;
+  }
+
+  uint8_t hdr[54] = {0};
+  auto put16 = [](uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; };
+  auto put32 = [](uint8_t* p, uint32_t v) {
+    p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF;
+  };
+  hdr[0] = 'B'; hdr[1] = 'M';
+  put32(hdr + 2,  kBmpSize);
+  put32(hdr + 10, 54);
+  put32(hdr + 14, 40);
+  put32(hdr + 18, kW);
+  put32(hdr + 22, kH);
+  put16(hdr + 26, 1);
+  put16(hdr + 28, 24);
+  put32(hdr + 34, kImgBytes);
+  put32(hdr + 38, 2835);
+  put32(hdr + 42, 2835);
+
+  const char* bnd = "----SkyCastShotBnd75";
+  String head;
+  head.reserve(400);
+  head += "--"; head += bnd; head += "\r\n";
+  head += "Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n";
+  head += chat; head += "\r\n";
+  head += "--"; head += bnd; head += "\r\n";
+  head += "Content-Disposition: form-data; name=\"caption\"\r\n\r\n";
+  head += "SKYCAST • " + fmtNow() + "\r\n";
+  head += "--"; head += bnd; head += "\r\n";
+  head += "Content-Disposition: form-data; name=\"document\"; filename=\"skycast_screen.bmp\"\r\n";
+  head += "Content-Type: image/bmp\r\n\r\n";
+  String tail = "\r\n--"; tail += bnd; tail += "--\r\n";
+  uint32_t totalLen = (uint32_t)head.length() + kBmpSize + (uint32_t)tail.length();
+
+  bool ok = false;
+  int httpCode = 0;
+  netTlsLock();
+  tlsReset();
+  WiFiClientSecure& cl = tlsClient();
+  cl.setTimeout(15);
+  if (cl.connect("api.telegram.org", 443)) {
+    cl.printf("POST /bot%s/sendDocument HTTP/1.1\r\n"
+              "Host: api.telegram.org\r\n"
+              "Content-Type: multipart/form-data; boundary=%s\r\n"
+              "Content-Length: %lu\r\n"
+              "Connection: close\r\n\r\n",
+              token.c_str(), bnd, (unsigned long)totalLen);
+    cl.write((const uint8_t*)head.c_str(), head.length());
+    cl.write(hdr, sizeof(hdr));
+    bool writeOk = true;
+    for (int r = 0; r < kH && writeOk; r++) {
+      int srcY = (kH - 1 - r) * 2;
+      gfx.readRect(0, srcY, 800, 1, line565);
+      for (int x = 0; x < kW; x++) {
+        const lgfx::rgb565_t& px = line565[x * 2];
+        rowBgr[x * 3 + 0] = px.B8();
+        rowBgr[x * 3 + 1] = px.G8();
+        rowBgr[x * 3 + 2] = px.R8();
+      }
+      if (cl.write(rowBgr, kRowBytes) != kRowBytes) writeOk = false;
+      if ((r & 15) == 15) vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (writeOk) {
+      cl.write((const uint8_t*)tail.c_str(), tail.length());
+      uint32_t t0 = millis();
+      while (!cl.available() && cl.connected() && (uint32_t)(millis() - t0) < 12000UL) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+      if (cl.available()) {
+        String st = cl.readStringUntil('\n');
+        int sp = st.indexOf(' ');
+        if (sp > 0) httpCode = st.substring(sp + 1).toInt();
+        ok = (httpCode == 200);
+      }
+    }
+    cl.stop();
+  }
+  tlsReset();
+  netTlsUnlock();
+  free(line565);
+  free(rowBgr);
+
+  {
+    Lock l(g_mux);
+    g_lastCode = httpCode;
+    if (ok) { g_sent++; g_lastErr = ""; }
+    else    { g_fail++; g_lastErr = "shot HTTP " + String(httpCode); }
+  }
+  Serial.printf("Telegram /shot: %s (HTTP %d)\n", ok ? "OK" : "FAIL", httpCode);
+  return ok;
+}
+
+// Отправка полного JSON-бэкапа всех настроек в Telegram как реальный файл (sendDocument)
+static bool sendBackupDocumentNow(const String& token, const String& chat) {
+  String json = backupBuildJson();
+  if (!json.length()) { noteErr("backup: пустой JSON"); return false; }
+
+  char fname[48] = "skycast-backup.json";
+  tm t{};
+  if (localTimeNow(&t)) {
+    snprintf(fname, sizeof(fname), "skycast-backup-%04d%02d%02d.json",
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  }
+
+  const char* bnd = "----SkyCastBkBnd40";
+  String head;
+  head.reserve(420);
+  head += "--"; head += bnd; head += "\r\n";
+  head += "Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n";
+  head += chat; head += "\r\n";
+  head += "--"; head += bnd; head += "\r\n";
+  head += "Content-Disposition: form-data; name=\"caption\"\r\n\r\n";
+  head += "💾 Полный бэкап SKYCAST v" FW_VERSION " • " + fmtNow() + "\r\n";
+  head += "--"; head += bnd; head += "\r\n";
+  head += "Content-Disposition: form-data; name=\"document\"; filename=\"";
+  head += fname; head += "\"\r\n";
+  head += "Content-Type: application/json\r\n\r\n";
+  String tail = "\r\n--"; tail += bnd; tail += "--\r\n";
+  uint32_t totalLen = (uint32_t)head.length() + (uint32_t)json.length() + (uint32_t)tail.length();
+
+  bool ok = false;
+  int httpCode = 0;
+  netTlsLock();
+  tlsReset();
+  WiFiClientSecure& cl = tlsClient();
+  cl.setTimeout(15);
+  if (cl.connect("api.telegram.org", 443)) {
+    cl.printf("POST /bot%s/sendDocument HTTP/1.1\r\n"
+              "Host: api.telegram.org\r\n"
+              "Content-Type: multipart/form-data; boundary=%s\r\n"
+              "Content-Length: %lu\r\n"
+              "Connection: close\r\n\r\n",
+              token.c_str(), bnd, (unsigned long)totalLen);
+    cl.write((const uint8_t*)head.c_str(), head.length());
+    const uint8_t* ptr = (const uint8_t*)json.c_str();
+    size_t rem = json.length();
+    bool writeOk = true;
+    while (rem > 0 && writeOk) {
+      size_t chunk = rem > 1024 ? 1024 : rem;
+      if (cl.write(ptr, chunk) != chunk) writeOk = false;
+      ptr += chunk; rem -= chunk;
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (writeOk) {
+      cl.write((const uint8_t*)tail.c_str(), tail.length());
+      uint32_t t0 = millis();
+      while (!cl.available() && cl.connected() && (uint32_t)(millis() - t0) < 12000UL) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+      if (cl.available()) {
+        String st = cl.readStringUntil('\n');
+        int sp = st.indexOf(' ');
+        if (sp > 0) httpCode = st.substring(sp + 1).toInt();
+        ok = (httpCode == 200);
+      }
+    }
+    cl.stop();
+  }
+  tlsReset();
+  netTlsUnlock();
+  {
+    Lock l(g_mux);
+    g_lastCode = httpCode;
+    if (ok) { g_sent++; g_lastErr = ""; }
+    else    { g_fail++; g_lastErr = "backup HTTP " + String(httpCode); }
+  }
+  v4Log("BACKUP", "Отправка JSON в Telegram: %s (HTTP %d, %u байт)", ok ? "OK" : "FAIL", httpCode, (unsigned)json.length());
+  return ok;
+}
+
 // getMe: проверяет токен и заодно узнаёт имя бота. Это первый вопрос при настройке -
 // "токен верный, но сообщения не идут" и "токен неверный" лечатся по-разному.
 static void checkBotNow(const String& token) {
-  WiFiClientSecure cl;
-  cl.setInsecure();
-  cl.setHandshakeTimeout(10);
-
+  netTlsLock();
+  tlsReset();
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(15000);
-  if (!http.begin(cl, apiUrl(token, "getMe"))) { noteErr("getMe: не удалось начать запрос"); return; }
+  http.setReuse(true);
+  if (!http.begin(tlsClient(), apiUrl(token, "getMe"))) {
+    tlsReset();
+    netTlsUnlock();
+    noteErr("getMe: не удалось начать запрос");
+    return;
+  }
 
   int code = http.GET();
   String resp;
   if (code > 0) resp = http.getString();
   http.end();
+  if (code < 0) tlsReset();
+  netTlsUnlock();
 
   {
     Lock l(g_mux);
@@ -467,14 +909,15 @@ static bool chatMatches(const String& cfgChat, int64_t id, const String& user) {
   return strtoll(cfgChat.c_str(), nullptr, 10) == (long long)id;
 }
 
-static void handleCommand(const String& token, const String& chat, String text) {
+static void handleCommand(const String& token, const String& chat, String text, const String& senderName = String()) {
   text.trim();
   if (!text.startsWith("/")) return;
 
   int sp = text.indexOf(' ');
   String cmd = sp < 0 ? text : text.substring(0, sp);
-  String arg = sp < 0 ? String() : text.substring(sp + 1);
-  arg.trim();
+  String argRaw = sp < 0 ? String() : text.substring(sp + 1);
+  argRaw.trim();
+  String arg = argRaw;
   arg.toLowerCase();
   int at = cmd.indexOf('@');
   if (at > 0) cmd = cmd.substring(0, at);      // /status@MyBot -> /status
@@ -485,10 +928,181 @@ static void handleCommand(const String& token, const String& chat, String text) 
   else if (cmd == "/menu")                      sendNow(token, chat, "Меню управления:", menuMarkup());
   else if (cmd == "/status")                    sendNow(token, chat, statusText());
   else if (cmd == "/weather")                   sendNow(token, chat, weatherText(true));
-  else if (cmd == "/temp")                      sendNow(token, chat, sensorsText());
+  else if (cmd == "/rooms")                     sendNow(token, chat, roomsText());
+  else if (cmd == "/astro")                     sendNow(token, chat, astroText());
+  else if (cmd == "/temp")                      sendNow(token, chat, sensorsText().length() ? sensorsText() : String("Нет свежих показаний датчиков."));
   else if (cmd == "/sensors") {
     String s = externalSensorsText();
     sendNow(token, chat, s.length() ? s : String("Нет свежих показаний выбранных датчиков."));
+  }
+  else if (cmd == "/bus")                       sendNow(token, chat, transportSummaryText());
+  else if (cmd == "/shot" || cmd == "/screen_shot") {
+    if (!sendScreenshotNow(token, chat)) sendNow(token, chat, "Не удалось отправить скриншот экрана.");
+  }
+  else if (cmd == "/air")                       sendNow(token, chat, extraAirTextRu());
+  else if (cmd == "/brief") {
+    Weather w; { Lock l(g_wxMux); w = g_wx; }
+    sendNow(token, chat, extraBriefingTextRu(w, false));
+  }
+  else if (cmd == "/away") {
+    int av = -1;
+    if (arg == "on" || arg == "1" || arg == "да") av = 1;
+    else if (arg == "off" || arg == "0" || arg == "нет") av = 0;
+    integrationsQueueCommand(IG_CMD_AWAY, av);
+    bool target = (av < 0) ? !extraIsAway() : (av != 0);
+    sendNow(token, chat, target ? "🌙 Режим «Никого нет дома» включён — экран погашен."
+                                : "☀ Режим «Никого нет дома» выключен — экран включён.");
+  }
+  else if (cmd == "/bright") {
+    int v = arg.toInt();
+    if (!arg.length() || v < 5 || v > 100) {
+      sendNow(token, chat, "Использование: /bright <5..100>");
+    } else {
+      integrationsQueueCommand(IG_CMD_BRIGHT, v);
+      sendNow(token, chat, "☀ Яркость установлена: " + String(v) + "%");
+    }
+  }
+  else if (cmd == "/todo") {
+    if (!argRaw.length()) {
+      sendNow(token, chat, extraTodoTextRu());
+    } else if (arg == "clear" || arg == "очистить") {
+      extraTodoClearDone();
+      sendNow(token, chat, "Выполненные дела очищены.\n\n" + extraTodoTextRu());
+    } else if (arg.startsWith("done ")) {
+      int n = arg.substring(5).toInt();
+      if (n >= 1 && extraTodoToggle(n - 1)) sendNow(token, chat, "Отметка изменена.\n\n" + extraTodoTextRu());
+      else sendNow(token, chat, "Неверный номер дела. Используйте /todo done 1");
+    } else if (arg.startsWith("pin ")) {
+      extraSetPinnedNote(argRaw.substring(4).c_str());
+      sendNow(token, chat, "📌 Заметка на главном экране обновлена.");
+    } else {
+      if (extraTodoAdd(argRaw.c_str())) sendNow(token, chat, "✅ Добавлено в список дел.\n\n" + extraTodoTextRu());
+      else sendNow(token, chat, "Список дел полон (макс. 12). Очистите выполненные: /todo clear");
+    }
+  }
+  else if (cmd == "/buy") {
+    if (!argRaw.length()) {
+      sendNow(token, chat, "Использование: /buy молоко, хлеб, сыр");
+    } else {
+      int n = v4ShopAdd(argRaw.c_str());
+      if (n > 0) sendNow(token, chat, "🛒 Добавлено (" + String(n) + ").\n\n" + v4ShopTextRu());
+      else       sendNow(token, chat, "Список покупок полон (макс. 16). Очистите купленное: /shop clear");
+    }
+  }
+  else if (cmd == "/shop") {
+    if (arg == "clear" || arg == "очистить") {
+      v4ShopClearBought();
+      sendNow(token, chat, "Купленные позиции очищены.\n\n" + v4ShopTextRu());
+    } else {
+      sendNow(token, chat, v4ShopTextRu());
+    }
+  }
+  else if (cmd == "/note") {
+    if (!argRaw.length()) {
+      V4Sticker sk; v4StickerGet(sk);
+      if (sk.active && sk.text[0]) sendNow(token, chat, "📌 Активный стикер на экране:\n«" + String(sk.text) + "»");
+      else sendNow(token, chat, "Стикеров нет. Отправьте: /note Суп на плите! (или /note clear)");
+    } else if (arg == "clear" || arg == "убрать" || arg == "0") {
+      v4StickerSet("", "");
+      sendNow(token, chat, "Стикер убран с экрана.");
+    } else {
+      v4StickerSet(senderName.length() ? senderName.c_str() : "Семья", argRaw.c_str());
+      sendNow(token, chat, "📌 Стикер повешен на экран станции. Когда нажмут «Прочитано», я напишу вам сюда!");
+    }
+  }
+  else if (cmd == "/dnd") {
+    int dv = -1;
+    if (arg == "on" || arg == "1" || arg == "да") dv = 1;
+    else if (arg == "off" || arg == "0" || arg == "нет") dv = 0;
+    integrationsQueueCommand(IG_CMD_DND, dv);
+    bool target = (dv < 0) ? !v4IsDndActive() : (dv != 0);
+    sendNow(token, chat, target ? "🔕 Режим «Не беспокоить» включён." : "🔔 Режим «Не беспокоить» выключен.");
+  }
+  else if (cmd == "/lock") {
+    int lv = -1;
+    if (arg == "on" || arg == "1" || arg == "да") lv = 1;
+    else if (arg == "off" || arg == "0" || arg == "нет") lv = 0;
+    integrationsQueueCommand(IG_CMD_LOCK, lv);
+    bool target = (lv < 0) ? !v4IsChildLocked() : (lv != 0);
+    sendNow(token, chat, target ? "🔒 Защита от детей включена — тачскрин заблокирован." : "🔓 Защита от детей снята.");
+  }
+  else if (cmd == "/backup") {
+    if (!sendBackupDocumentNow(token, chat)) sendNow(token, chat, "Не удалось отправить файл бэкапа.");
+  }
+  else if (cmd == "/say") {
+    if (!argRaw.length()) {
+      sendNow(token, chat, "Использование: /say <сообщение для экрана>");
+    } else {
+      integrationsPushAlert("Сообщение из Telegram", argRaw.c_str(), false);
+      sendNow(token, chat, "Показано на экране станции.");
+    }
+  }
+  else if (cmd == "/timer") {
+    if (!arg.length()) {
+      sendNow(token, chat, "Использование: /timer 10 (минуты) или /timer 0 (остановить)");
+    } else if (arg == "0" || arg == "stop" || arg == "стоп") {
+      integrationsQueueCommand(IG_CMD_TIMER, 0);
+      sendNow(token, chat, "Таймер остановлен.");
+    } else {
+      int m = arg.toInt();
+      if (m < 1 || m > 720) sendNow(token, chat, "Укажите время от 1 до 720 минут.");
+      else {
+        integrationsQueueCommand(IG_CMD_TIMER, m * 60);
+        sendNow(token, chat, "⏱ Кухонный таймер запущен на " + String(m) + " мин.");
+      }
+    }
+  }
+  else if (cmd == "/screen") {
+    int igCmd = IG_CMD_SCREEN;
+    if (arg == "main") igCmd = IG_CMD_MAIN;
+    else if (arg == "home") igCmd = IG_CMD_HOME;
+    else if (arg == "smart") igCmd = IG_CMD_SMART;
+    else if (arg == "clock") igCmd = IG_CMD_CLOCK;
+    else if (arg == "clock_wx") igCmd = IG_CMD_CLOCK_WX;
+    else if (arg == "clock_pro") igCmd = IG_CMD_CLOCK_PRO;
+    else if (arg == "bus") igCmd = IG_CMD_BUS;
+    else if (arg == "info") igCmd = IG_CMD_INFO;
+    else if (arg == "rooms") igCmd = IG_CMD_ROOMS;
+    else if (arg == "hourly") igCmd = IG_CMD_HOURLY;
+    else if (arg == "calendar") igCmd = IG_CMD_CALENDAR;
+    else if (arg == "alarms") igCmd = IG_CMD_ALARMS;
+    else if (arg == "media") igCmd = IG_CMD_MEDIA;
+    else if (arg == "photo") igCmd = IG_CMD_PHOTO;
+    else if (arg == "notes") igCmd = IG_CMD_NOTES;
+    else if (arg == "air") igCmd = IG_CMD_AIR;
+    else if (arg == "cam") igCmd = IG_CMD_CAM;
+    else if (arg == "lamp") igCmd = IG_CMD_LAMP;
+    else if (arg == "net") igCmd = IG_CMD_NET;
+    else if (arg == "radar") igCmd = IG_CMD_RADAR;
+    else if (arg == "plan") igCmd = IG_CMD_PLAN;
+    else if (arg == "habits") igCmd = IG_CMD_HABITS;
+    else if (arg == "finance") igCmd = IG_CMD_FINANCE;
+    else if (arg == "qr") igCmd = IG_CMD_QR;
+    else if (arg == "doodle") igCmd = IG_CMD_DOODLE;
+    else if (arg == "focus") igCmd = IG_CMD_FOCUS;
+    else if (arg == "shop") igCmd = IG_CMD_SHOP;
+    else if (arg == "family") igCmd = IG_CMD_FAMILY;
+    else if (arg == "energy") igCmd = IG_CMD_ENERGY;
+    else if (arg == "schedule") igCmd = IG_CMD_SCHEDULE;
+    else if (arg == "climate") igCmd = IG_CMD_CLIMATE;
+    else if (arg == "world") igCmd = IG_CMD_WORLD;
+    else if (arg == "diag") igCmd = IG_CMD_DIAG;
+    integrationsQueueCommand(igCmd, 0);
+    sendNow(token, chat, arg.length() ? ("Экран переключён: " + arg) : String("Переключил экран на следующий."));
+  }
+  else if (cmd == "/alerts") {
+    TelegramConfig c = telegramGetConfig();
+    String s = "Умные уведомления:\n";
+    s += String("• Заморозки (≤0 °C): ") + (c.alertFrost ? "вкл" : "выкл") + "\n";
+    s += String("• Скачок давления (≥4 мм/3ч): ") + (c.alertPresDrop ? "вкл" : "выкл") + "\n";
+    s += String("• Пропажа датчика Wi-Fi: ") + (c.alertSensOffline ? "вкл" : "выкл") + "\n";
+    s += String("• Порог T датчика: ");
+    if (c.alertTempLo > -90.0f || c.alertTempHi < 90.0f) {
+      s += (c.alertTempLo > -90.0f ? String(c.alertTempLo, 1) : String("—")) + " .. " +
+           (c.alertTempHi < 90.0f ? String(c.alertTempHi, 1) : String("—")) + " °C";
+    } else s += "выкл";
+    s += "\nНастройка — в веб-интерфейсе (/settings/telegram).";
+    sendNow(token, chat, s);
   }
   else if (cmd == "/ip")                        sendNow(token, chat, netText());
   else if (cmd == "/reboot" || cmd == "/restart") {
@@ -497,8 +1111,8 @@ static void handleCommand(const String& token, const String& chat, String text) 
       if (g_rebootAskedAt && (uint32_t)(millis() - g_rebootAskedAt) < 60000UL) {
         g_rebootAskedAt = 0;
         sendNow(token, chat, "Перезагружаюсь. Через полминуты буду на связи.");
-        vTaskDelay(pdMS_TO_TICKS(1000));       // дать сообщению уйти
-        ESP.restart();
+        vTaskDelay(pdMS_TO_TICKS(500));
+        integrationsQueueCommand(IG_CMD_REBOOT, 0);
       } else {
         sendNow(token, chat, "Подтверждение устарело. Отправьте /reboot, затем /reboot yes.");
       }
@@ -518,14 +1132,17 @@ static void answerCallback(const String& token, const String& cbId, const String
   String body;
   serializeJson(doc, body);
 
+  netTlsLock();
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(10000);
   http.setReuse(true);
-  if (!http.begin(tlsClient(), apiUrl(token, "answerCallbackQuery"))) return;
+  if (!http.begin(tlsClient(), apiUrl(token, "answerCallbackQuery"))) { tlsReset(); netTlsUnlock(); return; }
   http.addHeader("Content-Type", "application/json");
-  http.POST(body);
+  int code = http.POST(body);
   http.end();
+  if (code < 0) tlsReset();
+  netTlsUnlock();
 }
 
 // Баннер на экране станции (забирает main.cpp)
@@ -548,22 +1165,44 @@ static void setCommandsNow(const String& token) {
   const char* body =
     "{\"commands\":["
     "{\"command\":\"status\",\"description\":\"Статус станции\"},"
-    "{\"command\":\"weather\",\"description\":\"Погода и прогноз\"},"
-    "{\"command\":\"temp\",\"description\":\"Датчик в комнате\"},"
-    "{\"command\":\"sensors\",\"description\":\"Датчики по Wi-Fi\"},"
+    "{\"command\":\"weather\",\"description\":\"Погода, совет и Kp\"},"
+    "{\"command\":\"shot\",\"description\":\"Живой скриншот экрана\"},"
+    "{\"command\":\"brief\",\"description\":\"Утренняя/дневная сводка\"},"
+    "{\"command\":\"todo\",\"description\":\"Список дел и заметка\"},"
+    "{\"command\":\"buy\",\"description\":\"Добавить в покупки\"},"
+    "{\"command\":\"shop\",\"description\":\"Список покупок\"},"
+    "{\"command\":\"note\",\"description\":\"Семейный стикер на экран\"},"
+    "{\"command\":\"dnd\",\"description\":\"Режим Не беспокоить\"},"
+    "{\"command\":\"lock\",\"description\":\"Защита от детей\"},"
+    "{\"command\":\"backup\",\"description\":\"Полный JSON-бэкап настроек\"},"
+    "{\"command\":\"air\",\"description\":\"Воздух AQI, УФ, CO2 и барометр\"},"
+    "{\"command\":\"away\",\"description\":\"Режим Никого нет дома\"},"
+    "{\"command\":\"bright\",\"description\":\"Яркость экрана (5..100)\"},"
+    "{\"command\":\"rooms\",\"description\":\"Все комнаты и датчики\"},"
+    "{\"command\":\"astro\",\"description\":\"Луна, световой день и Kp\"},"
+    "{\"command\":\"temp\",\"description\":\"Датчики по Wi-Fi\"},"
+    "{\"command\":\"sensors\",\"description\":\"Подробно о датчиках\"},"
+    "{\"command\":\"bus\",\"description\":\"Ближайшие автобусы\"},"
+    "{\"command\":\"screen\",\"description\":\"Переключить экран\"},"
+    "{\"command\":\"say\",\"description\":\"Сообщение на экран станции\"},"
+    "{\"command\":\"timer\",\"description\":\"Кухонный таймер (мин)\"},"
+    "{\"command\":\"alerts\",\"description\":\"Умные уведомления\"},"
     "{\"command\":\"menu\",\"description\":\"Меню с кнопками\"},"
     "{\"command\":\"ip\",\"description\":\"Сеть и IP\"},"
     "{\"command\":\"reboot\",\"description\":\"Перезагрузка\"},"
     "{\"command\":\"help\",\"description\":\"Справка\"}"
     "]}";
+  netTlsLock();
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(10000);
   http.setReuse(true);
-  if (!http.begin(tlsClient(), apiUrl(token, "setMyCommands"))) return;
+  if (!http.begin(tlsClient(), apiUrl(token, "setMyCommands"))) { tlsReset(); netTlsUnlock(); return; }
   http.addHeader("Content-Type", "application/json");
   int code = http.POST((uint8_t*)body, strlen(body));
   http.end();
+  if (code < 0) tlsReset();
+  netTlsUnlock();
   Serial.printf("Telegram: список команд %s (%d)\n", code == 200 ? "обновлён" : "не обновлён", code);
 }
 
@@ -578,11 +1217,53 @@ static void handleCallback(const String& token, const String& chat, const String
     setBanner("Telegram: погода");
     answerCallback(token, cbId, "Погода");
     sendNow(token, chat, weatherText(true), menuMarkup());
+  } else if (data == "rm") {
+    setBanner("Telegram: комнаты");
+    answerCallback(token, cbId, "Комнаты");
+    sendNow(token, chat, roomsText(), menuMarkup());
+  } else if (data == "ast") {
+    setBanner("Telegram: астрономия");
+    answerCallback(token, cbId, "Астро и Kp");
+    sendNow(token, chat, astroText(), menuMarkup());
   } else if (data == "sn") {
     setBanner("Telegram: датчики");
     answerCallback(token, cbId, "Датчики");
     String s = externalSensorsText();
     sendNow(token, chat, s.length() ? s : String("Нет свежих показаний выбранных датчиков."), menuMarkup());
+  } else if (data == "bus") {
+    setBanner("Telegram: автобусы");
+    answerCallback(token, cbId, "Транспорт");
+    sendNow(token, chat, transportSummaryText(), menuMarkup());
+  } else if (data == "shot") {
+    answerCallback(token, cbId, "Снимаю экран...");
+    if (!sendScreenshotNow(token, chat)) sendNow(token, chat, "Ошибка отправки скриншота.", menuMarkup());
+  } else if (data == "todo") {
+    answerCallback(token, cbId, "Дела");
+    sendNow(token, chat, extraTodoTextRu(), menuMarkup());
+  } else if (data == "shop") {
+    answerCallback(token, cbId, "Покупки");
+    sendNow(token, chat, v4ShopTextRu(), menuMarkup());
+  } else if (data == "bk") {
+    answerCallback(token, cbId, "Готовлю бэкап...");
+    if (!sendBackupDocumentNow(token, chat)) sendNow(token, chat, "Ошибка отправки бэкапа.", menuMarkup());
+  } else if (data == "air") {
+    answerCallback(token, cbId, "Воздух и УФ");
+    sendNow(token, chat, extraAirTextRu(), menuMarkup());
+  } else if (data == "brief") {
+    answerCallback(token, cbId, "Сводка дня");
+    Weather w; { Lock l(g_wxMux); w = g_wx; }
+    sendNow(token, chat, extraBriefingTextRu(w, false), menuMarkup());
+  } else if (data == "away") {
+    bool target = !extraIsAway();
+    integrationsQueueCommand(IG_CMD_AWAY, target ? 1 : 0);
+    answerCallback(token, cbId, target ? "Экран выключен" : "Экран включён");
+    sendNow(token, chat, target ? "🌙 Режим «Никого нет дома» включён." : "☀ Режим «Никого нет дома» выключен.", menuMarkup());
+  } else if (data == "scr_smart") {
+    integrationsQueueCommand(IG_CMD_SMART, 0);
+    answerCallback(token, cbId, "Экран Умный дом");
+  } else if (data == "scr_next") {
+    integrationsQueueCommand(IG_CMD_SCREEN, 0);
+    answerCallback(token, cbId, "Следующий экран");
   } else if (data == "ip") {
     setBanner("Telegram: сеть и IP");
     answerCallback(token, cbId, "Сеть");
@@ -592,9 +1273,7 @@ static void handleCallback(const String& token, const String& chat, const String
     int v = (int)g_set.brDay + (data == "bl+" ? 10 : -10);
     if (v < 5) v = 5;
     if (v > 100) v = 100;
-    g_set.brDay = (uint8_t)v;
-    brightnessSetPercent(v);
-    settingsSave();
+    integrationsQueueCommand(IG_CMD_BRIGHT, v);   // безопасное применение и сохранение в loop()!
     char b[64];
     snprintf(b, sizeof(b), "Яркость днём: %d %%", v);
     answerCallback(token, cbId, b);
@@ -608,8 +1287,8 @@ static void handleCallback(const String& token, const String& chat, const String
     setBanner("Перезагрузка...");
     answerCallback(token, cbId, "Перезагружаюсь");
     sendNow(token, chat, "Перезагружаюсь. Через полминуты буду на связи.");
-    vTaskDelay(pdMS_TO_TICKS(1200));
-    ESP.restart();
+    vTaskDelay(pdMS_TO_TICKS(500));
+    integrationsQueueCommand(IG_CMD_REBOOT, 0);
   } else if (data == "rbn") {
     answerCallback(token, cbId, "Отменено");
   } else {
@@ -618,25 +1297,45 @@ static void handleCallback(const String& token, const String& chat, const String
 }
 
 static void pollUpdates(const String& token, const String& chat, bool allowCommands) {
-  String url = apiUrl(token, "getUpdates") + "?timeout=0&limit=10&offset=" +
+  // Long-polling timeout=25 с: команды приходят мгновенно, а Wi-Fi/TLS срабатывает в 2.5 раза реже
+  String url = apiUrl(token, "getUpdates") + "?timeout=25&limit=10&offset=" +
                String((long long)g_lastUpdate + 1);
 
+  netTlsLock();
   HTTPClient http;
   http.setConnectTimeout(8000);
-  http.setTimeout(12000);
+  http.setTimeout(32000);
   http.setReuse(true);
-  if (!http.begin(tlsClient(), url)) { noteErr("getUpdates: не удалось начать запрос"); notePollErr(); return; }
+  if (!http.begin(tlsClient(), url)) {
+    tlsReset();
+    netTlsUnlock();
+    noteErr("getUpdates: не удалось начать запрос");
+    notePollErr();
+    return;
+  }
 
   int code = http.GET();
   String resp;
   if (code > 0) resp = http.getString();
   http.end();
+  if (code < 0) tlsReset();
+  netTlsUnlock();
+
+  {
+    Lock l(g_mux);
+    g_lastCode = code;
+    if (code > 0) g_lastResp = resp.substring(0, 120);
+  }
 
   if (code != 200) {
-    String d = apiDesc(resp);
-    // 409 - у бота стоит вебхук, getUpdates тогда запрещён: сообщаем один раз и надолго
-    if (d.indexOf("webhook") >= 0) noteErr("у бота включён вебхук — команды принимать нельзя, отключите его в @BotFather");
-    else noteErr("getUpdates: " + d);
+    if (code < 0) {
+      size_t dramKb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024;
+      noteErr("getUpdates: " + HTTPClient::errorToString(code) + " (DRAM " + String((unsigned)dramKb) + " КБ)");
+    } else {
+      String d = apiDesc(resp);
+      if (d.indexOf("webhook") >= 0) noteErr("у бота включён вебхук — команды принимать нельзя, отключите его в @BotFather");
+      else noteErr("getUpdates: " + d);
+    }
     notePollErr();
     return;
   }
@@ -673,7 +1372,109 @@ static void pollUpdates(const String& token, const String& chat, bool allowComma
       continue;
     }
     { Lock l(g_mux); g_recvMsg++; }
-    if (allowCommands) handleCommand(token, chat, msg["text"] | "");
+    String fn = msg["from"]["first_name"] | "";
+    if (allowCommands) handleCommand(token, chat, msg["text"] | "", fn);
+  }
+}
+
+// ------------------------------------------------------------
+// Автоматические умные уведомления (вызывается раз в минуту из telegramTask)
+// ------------------------------------------------------------
+static void checkSmartAlerts(const TelegramConfig& c) {
+  if (!c.enabled || !c.token.length() || !c.chat.length()) return;
+  const uint32_t now = millis();
+
+  // 1) Заморозки (по прогнозу на сегодня/завтра <= 0°C, не чаще 1 раза в сутки)
+  static int lastFrostDay = -1;
+  if (c.alertFrost) {
+    Weather w; bool have = false;
+    { Lock l(g_wxMux); w = g_wx; have = g_wxSet; }
+    if (have && w.dayCount > 0) {
+      tm lt;
+      if (localTimeNow(&lt) && lt.tm_yday != lastFrostDay) {
+        float tMin = w.days[0].tmin;
+        if (w.dayCount > 1 && w.days[1].tmin < tMin) tMin = w.days[1].tmin;
+        if (tMin <= 0.0f) {
+          lastFrostDay = lt.tm_yday;
+          char b[128];
+          snprintf(b, sizeof(b), "❄️ Предупреждение о заморозках: ожидается до %.1f °C.", (double)tMin);
+          telegramSend(b);
+        }
+      }
+    }
+  }
+
+  // 2) Резкое изменение давления (>= 4 мм рт. ст. за 3 часа)
+  static int presHist[18] = {0};
+  static int presCnt = 0;
+  static uint32_t lastPresSample = 0;
+  static uint32_t lastPresAlert = 0;
+  if (c.alertPresDrop && (lastPresSample == 0 || (uint32_t)(now - lastPresSample) >= 600000UL)) {
+    lastPresSample = now;
+    int curP = 0;
+    float t, h, p;
+    if (wsensorsHome(t, h, p) && isfinite(p)) curP = (int)lroundf(p * 0.750062f);
+    else {
+      Lock l(g_wxMux);
+      if (g_wxSet && g_wx.hasCur) curP = g_wx.cur.pressureMmHg;
+    }
+    if (curP >= 650 && curP <= 820) {
+      if (presCnt < 18) presHist[presCnt++] = curP;
+      else {
+        memmove(presHist, presHist + 1, sizeof(int) * 17);
+        presHist[17] = curP;
+      }
+      if (presCnt >= 12 && (lastPresAlert == 0 || (uint32_t)(now - lastPresAlert) >= 6UL * 3600000UL)) {
+        int diff = curP - presHist[0];
+        if (abs(diff) >= 4) {
+          lastPresAlert = now;
+          char b[128];
+          snprintf(b, sizeof(b), "📉 Резкое изменение давления: %+d мм рт. ст. (сейчас %d мм).", diff, curP);
+          telegramSend(b);
+        }
+      }
+    }
+  }
+
+  // 3) Пропажа датчика Wi-Fi и выход температуры за пороги
+  static uint32_t sensOffMask = 0;
+  static uint32_t sensRngMask = 0;
+  int staleMin = wsensorsStaleMin();
+  uint32_t staleMs = staleMin > 0 ? (uint32_t)staleMin * 60000UL : 35UL * 60000UL;
+  int total = wsensorsCount();
+  for (int i = 0; i < total && i < 16; i++) {
+    String key, label;
+    if (!wsensorsInfo(i, key, label)) continue;
+    float t = NAN, h = NAN, p = NAN;
+    uint32_t age = 0;
+    if (!wsensorsValues(i, t, h, p, age) || age == 0) continue;
+    String nm = label.length() ? label : key;
+
+    if (c.alertSensOffline) {
+      bool isOff = (age > staleMs);
+      bool wasOff = (sensOffMask & (1u << i)) != 0;
+      if (isOff && !wasOff) {
+        sensOffMask |= (1u << i);
+        telegramSend("⚠️ Датчик «" + nm + "» не выходит на связь уже " + String(age / 60000UL) + " мин.");
+      } else if (!isOff && wasOff) {
+        sensOffMask &= ~(1u << i);
+        telegramSend("✅ Датчик «" + nm + "» снова на связи.");
+      }
+    }
+
+    if (!isnan(t) && age <= staleMs && (c.alertTempLo > -90.0f || c.alertTempHi < 90.0f)) {
+      bool bad = (c.alertTempLo > -90.0f && t < c.alertTempLo) ||
+                 (c.alertTempHi < 90.0f && t > c.alertTempHi);
+      bool wasBad = (sensRngMask & (1u << i)) != 0;
+      if (bad && !wasBad) {
+        sensRngMask |= (1u << i);
+        char b[128];
+        snprintf(b, sizeof(b), "🌡 Тревога температуры! «%s»: %+.1f °C.", nm.c_str(), (double)t);
+        telegramSend(b);
+      } else if (!bad && wasBad) {
+        sensRngMask &= ~(1u << i);
+      }
+    }
   }
 }
 
@@ -681,7 +1482,7 @@ static void pollUpdates(const String& token, const String& chat, bool allowComma
 // Фоновая задача
 // ------------------------------------------------------------
 static void telegramTask(void*) {
-  uint32_t lastPoll = 0, lastStatus = millis(), lastSensors = millis();
+  uint32_t lastPoll = 0, lastStatus = millis(), lastSensors = millis(), lastAlertChk = millis();
   uint32_t pollEvery = TG_POLL_MS;          // растёт при ошибках связи, чтобы не долбить сеть
 
   for (;;) {
@@ -701,6 +1502,20 @@ static void telegramTask(void*) {
     if (g_checkBot) {
       g_checkBot = false;
       checkBotNow(c.token);
+      continue;
+    }
+
+    // отложенная отправка живого скриншота (например, с доски рисования «В Telegram»)
+    if (g_shotPending && c.chat.length() > 0) {
+      g_shotPending = false;
+      sendScreenshotNow(c.token, c.chat);
+      continue;
+    }
+
+    // отложенная отправка JSON-бэкапа (по кнопке на экране Диагностики, /update или раз в неделю)
+    if ((g_backupPending || v4TakeWeeklyBackupDue()) && c.chat.length() > 0) {
+      g_backupPending = false;
+      sendBackupDocumentNow(c.token, c.chat);
       continue;
     }
 
@@ -761,18 +1576,35 @@ static void telegramTask(void*) {
       String rep = externalSensorsText();
       if (rep.length()) telegramSend(rep);
     }
+
+    // 5) умные автоматические алерты (раз в 60 с)
+    if ((uint32_t)(now - lastAlertChk) >= 60000UL) {
+      lastAlertChk = now;
+      checkSmartAlerts(c);
+    }
   }
 }
 
 void telegramStart() {
   ensureMux();
+  // Стек во внутренней DRAM (PSRAM-стек задач на Core 0 конфликтует с RGB LCD DMA и вызывает мерцание экрана)
   BaseType_t ok = xTaskCreatePinnedToCore(telegramTask, "telegram", TG_TASK_STACK, nullptr, 1, nullptr, 0);
+  g_tgStackInDram = (ok == pdPASS);
+  if (ok != pdPASS) {
+    ok = xTaskCreatePinnedToCoreWithCaps(
+        telegramTask, "telegram", 14336, nullptr, 1, nullptr, 0,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
   {
     Lock l(g_mux);
     g_taskOk = (ok == pdPASS);
   }
-  Serial.printf("Задача Telegram: %s\n", ok == pdPASS ? "запущена" : "НЕ СОЗДАНА (мало памяти)");
+  Serial.printf("Задача Telegram: %s (%s)\n",
+                ok == pdPASS ? "запущена" : "НЕ СОЗДАНА (мало памяти)",
+                g_tgStackInDram ? "DRAM стек" : "PSRAM стек");
 }
+
+bool telegramStackInDram() { return g_tgStackInDram; }
 
 // ------------------------------------------------------------
 // Уведомления
@@ -796,8 +1628,17 @@ void telegramNotifyAlarm(int hour, int minute) {
     if (!g_cfg.enabled || !g_cfg.onAlarm) return;
   }
   char b[120];
-  snprintf(b, sizeof(b), "Будильник %02d:%02d — сработал.", hour, minute);
+  snprintf(b, sizeof(b), "⏰ Будильник %02d:%02d — сработал.", hour, minute);
   telegramSend(b);
+}
+
+void telegramNotifyTimer(const char* label) {
+  ensureMux();
+  {
+    Lock l(g_mux);
+    if (!g_cfg.enabled || !g_cfg.onAlarm) return;
+  }
+  telegramSend(String("⏱ Таймер завершён: ") + (label && label[0] ? label : "Кухонный таймер"));
 }
 
 String telegramStatus() {
@@ -873,10 +1714,17 @@ static String buildPage(const String& notice, bool isErr) {
   h += "<p class=\"hint\">Токен: @BotFather → /newbot. ID чата: напишите @userinfobot или своему боту — "
        "он покажет id. Группам id начинается с минуса.</p></div>";
 
-  h += "<div class=\"card\"><div class=\"t\">Что присылать</div>";
+  h += "<div class=\"card\"><div class=\"t\">Что присылать и умные уведомления</div>";
   h += chkBox("boot", "boot", c.onBoot, "Сообщение при запуске станции (IP-адрес)");
-  h += chkBox("alarm", "alarm", c.onAlarm, "Сработал будильник");
-  h += chkBox("cmd", "cmd", c.commands, "Отвечать на команды (/status, /weather, /temp, /ip)");
+  h += chkBox("alarm", "alarm", c.onAlarm, "Сработал будильник или кухонный таймер");
+  h += chkBox("cmd", "cmd", c.commands, "Отвечать на команды (/status, /weather, /bus, /screen, /say, /timer)");
+  h += chkBox("afrost", "afrost", c.alertFrost, "Предупреждать о заморозках (≤ 0 °C)");
+  h += chkBox("apres", "apres", c.alertPresDrop, "Сообщать о скачке давления (≥ 4 мм за 3 ч)");
+  h += chkBox("aoff", "aoff", c.alertSensOffline, "Сообщать, если Wi-Fi датчик пропал со связи");
+  h += "<label>Порог низкой T датчика, °C (-99 = выкл)</label>"
+       "<input type=\"number\" step=\"0.5\" name=\"atlo\" value=\"" + String(c.alertTempLo, 1) + "\">";
+  h += "<label>Порог высокой T датчика, °C (99 = выкл)</label>"
+       "<input type=\"number\" step=\"0.5\" name=\"athi\" value=\"" + String(c.alertTempHi, 1) + "\">";
   h += "<label>Периодическая сводка, минут (0 — не присылать)</label>"
        "<input type=\"number\" name=\"stmin\" min=\"0\" max=\"1440\" value=\"" + String(c.statusMin) + "\">";
   h += "</div>";
@@ -958,7 +1806,7 @@ void telegramRegisterWeb(AsyncWebServer& srv) {
     else if (r->hasParam("stest")) notice = "Показания датчиков отправлены в очередь — проверьте чат.";
     else if (r->hasParam("test")) notice = "Проверочное сообщение в очереди — проверьте чат.";
     else if (r->hasParam("ok")) notice = "Сохранено";
-    r->send(200, "text/html; charset=utf-8", buildPage(notice, err));
+    webSendPsram(r, 200, "text/html; charset=utf-8", buildPage(notice, err));
   });
 
   srv.on("/settings/telegram", HTTP_POST, [](AsyncWebServerRequest* r) {
@@ -972,6 +1820,11 @@ void telegramRegisterWeb(AsyncWebServer& srv) {
     c.onBoot    = r->hasParam("boot", true);
     c.onAlarm   = r->hasParam("alarm", true);
     c.commands  = r->hasParam("cmd", true);
+    c.alertFrost       = r->hasParam("afrost", true);
+    c.alertPresDrop    = r->hasParam("apres", true);
+    c.alertSensOffline = r->hasParam("aoff", true);
+    if (P("atlo").length()) c.alertTempLo = P("atlo").toFloat();
+    if (P("athi").length()) c.alertTempHi = P("athi").toFloat();
     c.statusMin = P("stmin").toInt();
     c.sendSensors = r->hasParam("sen", true);
     c.sensorMin = P("senmin").toInt();

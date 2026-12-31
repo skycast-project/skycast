@@ -20,7 +20,7 @@ struct Settings {
   char     wifiSsid[33] = WIFI_SSID;
   char     wifiPass[65] = WIFI_PASS;
   char     owmKey[41]   = OWM_API_KEY;
-  uint8_t  wxSrc = 0;            // 0 - OpenWeatherMap, 1 - Pirate Weather
+  uint8_t  wxSrc = 0;            // 0 - OpenWeatherMap, 1 - Pirate Weather, 2 - Роутер, 3 - Open-Meteo (без ключа)
   char     pwKey[41]   = "";    // ключ Pirate Weather
   char     city[32]     = CITY_NAME;
   float    lat = (float)atof(OWM_LAT);
@@ -88,11 +88,124 @@ extern uint32_t g_secColor;       // секунды
 #define MONTH_COLOR_DEFAULT 0xFFC400
 #define SEC_COLOR_DEFAULT   0xF0F4FA
 
-// Раскладка экрана часов: 0 - как была (день недели/число/месяц справа), 1 - дата сверху,
-// секунды внизу справа, над ними день недели (как в PixelHub)
-#define CLOCK_LAYOUT_COUNT 2
-static const char* const CLOCK_LAYOUT_NAMES[CLOCK_LAYOUT_COUNT] = {"1", "2"};
+// Раскладка экрана часов: 0 - дата снизу, 1 - дата сверху, 2 - аналоговые, 3 - отрывной, 4 - Никси ИН-14, 5 - часами словами
+#define CLOCK_LAYOUT_COUNT 6
+static const char* const CLOCK_LAYOUT_NAMES[CLOCK_LAYOUT_COUNT] = {
+  "1 · Дата снизу", "2 · Дата сверху", "3 · Аналоговые", "4 · Отрывной",
+  "5 · Никси ИН-14", "6 · Словами"
+};
 extern uint8_t g_clockLayout;
+
+// Идентификаторы всех экранов (совпадают с enum Mode в main.cpp и битами g_screenMask)
+enum ScreenId : uint8_t {
+  SCR_MAIN      = 0,  // Погода (5 тем)
+  SCR_CLOCK     = 1,  // Большие часы (вкл. Аналоговые, Отрывной, Никси ИН-14, Словами)
+  SCR_CLOCK_WX  = 2,  // Часы + прогноз
+  SCR_CLOCK_PRO = 3,  // Метеостанция PRO
+  SCR_HOME      = 4,  // Микроклимат дома (графики 24 ч)
+  SCR_INFO      = 5,  // Сводка (3 колонки)
+  SCR_BUS       = 6,  // Транспорт
+  SCR_SMART     = 7,  // Умный дом 2.0
+  SCR_ROOMS     = 8,  // Все комнаты / Датчики
+  SCR_HOURLY    = 9,  // Прогноз 24 ч + Астрономия + Kp
+  SCR_CALENDAR  = 10, // Настенный календарь + события
+  SCR_ALARMS    = 11, // Будильники и таймер (тач)
+  SCR_MEDIA     = 12, // Сейчас играет (Home Assistant)
+  SCR_PHOTO     = 13, // Фоторамка с SD-карты
+  SCR_NOTES     = 14, // Список дел и заметки (тач)
+  SCR_AIR       = 15, // Качество воздуха, УФ и барометр
+  SCR_CAM       = 16, // Камера / Домофон (JPEG)
+  SCR_LAMP      = 17, // Прикроватный ночник / Лампа
+  SCR_NET       = 18, // Монитор дома, сети и батареек
+  SCR_RADAR     = 19, // Живой метео-радар осадков
+  SCR_PLAN      = 20, // Интерактивный план комнат
+  SCR_HABITS    = 21, // Трекер привычек и бытовых дел
+  SCR_FINANCE   = 22, // Курсы валют ЦБ РФ и крипто
+  SCR_QR        = 23, // Гостевой Wi-Fi (QR-код)
+  SCR_DOODLE    = 24, // Записка пальцем на тачскрине
+  SCR_FOCUS     = 25, // Фокус / Помодоро + звуки SD
+  SCR_SHOP      = 26, // Семейный список покупок (тач + TG)
+  SCR_FAMILY    = 27, // Кто дома (семья HA)
+  SCR_ENERGY    = 28, // Электричество и счётчики ЖКХ (HA)
+  SCR_SCHEDULE  = 29, // Обратный отсчёт, платежи и неделя Пн–Вс
+  SCR_CLIMATE   = 30, // Управление климатом / термостатом HA
+  SCR_WORLD     = 31, // Мировое время, «Сегодня vs Вчера» и рекорды
+  SCR_DIAG      = 32, // Диагностика станции (тач)
+  SCR_COUNT     = 33
+};
+static const char* const SCREEN_NAMES[SCR_COUNT] = {
+  "Погода", "Часы", "Часы + погода", "Часы PRO",
+  "Дома (графики)", "Сводка", "Транспорт", "Умный дом",
+  "Все комнаты", "24 ч и Астро", "Календарь", "Будильники",
+  "Сейчас играет", "Фоторамка SD",
+  "Дела и заметки", "Воздух и УФ", "Камера / Домофон", "Ночник / Лампа",
+  "Монитор дома", "Метео-радар", "План комнат", "Привычки дома",
+  "Курсы валют", "Гостевой Wi-Fi", "Записка пальцем", "Помодоро и звуки",
+  "Список покупок", "Кто дома", "Энергия и ЖКХ", "Планы и платежи",
+  "Климат HA", "Мир и рекорды", "Диагностика"
+};
+// По умолчанию в карусели включены основные повседневные экраны (нишевые доступны с дашборда/Telegram или галочкой в /settings)
+static const uint64_t DEFAULT_SCREEN_MASK =
+  0x00003FFFULL | (1ULL << SCR_NOTES) | (1ULL << SCR_AIR) | (1ULL << SCR_RADAR) |
+  (1ULL << SCR_PLAN) | (1ULL << SCR_HABITS) | (1ULL << SCR_FINANCE) |
+  (1ULL << SCR_SHOP) | (1ULL << SCR_SCHEDULE) | (1ULL << SCR_WORLD) | (1ULL << SCR_DIAG);
+extern uint64_t g_screenMask;       // 64-битная маска включённых экранов карусели (SCR_MAIN всегда вкл)
+extern uint16_t g_autoCarouselSec;  // автосмена экранов (0 = выкл, 15..600 с)
+
+// Пользовательские события / дни рождения для настенного календаря
+#define CAL_EVENT_MAX 8
+struct CalEvent {
+  uint8_t day   = 0;   // 1..31 (0 = слот пуст)
+  uint8_t month = 0;   // 1..12
+  char    title[28] = "";
+};
+extern CalEvent g_calEvents[CAL_EVENT_MAX];
+
+// Плавное изменение яркости при переходе день <-> ночь (хранится отдельным ключом NVS)
+extern bool g_smoothNightBr;
+
+// Тема главного экрана погоды: 0 - Классический, 1 - Живое Небо, 2 - Метео-кабина PRO, 3 - Открытка, 4 - Умный дашборд
+#define WEATHER_THEME_COUNT 5
+static const char* const WEATHER_THEME_NAMES[WEATHER_THEME_COUNT] = {
+  "Классический", "Живое Небо", "Метео-кабина PRO", "Открытка", "Умный дашборд"
+};
+extern uint8_t g_weatherTheme;
+
+// Глобальный стиль оформления остальных экранов:
+// 0 - Атмосферное стекло, 1 - Живой фон по погоде, 2 - Тёмная кабина OLED
+#define UI_THEME_COUNT 3
+static const char* const UI_THEME_NAMES[UI_THEME_COUNT] = {
+  "Атмосферное стекло", "Живой фон по погоде", "Тёмная кабина OLED"
+};
+extern uint8_t g_uiTheme;
+
+// Аппаратная частота RGB PCLK (точные целочисленные делители 240 МГц — без джиттера и мерцания VCOM)
+#define LCD_PCLK_COUNT 5
+static const uint32_t LCD_PCLK_HZ_TABLE[LCD_PCLK_COUNT] = {
+  12000000UL,  // 0: 12.0 МГц (240/20, ~26 Гц — баланс плавности и PSRAM)
+  13333333UL,  // 1: 13.3 МГц (240/18, ~29 Гц — плавный)
+  15000000UL,  // 2: 15.0 МГц (240/16, ~32.6 Гц — макс. плавность)
+  10000000UL,  // 3: 10.0 МГц (240/24, ~21.7 Гц — мягкий)
+  8600000UL    // 4: 8.6 МГц (~18.7 Гц — исходная)
+};
+static const char* const LCD_PCLK_NAMES[LCD_PCLK_COUNT] = {
+  "12.0 МГц (~26 Гц, рекомендуемый)",
+  "13.3 МГц (~29 Гц, плавный)",
+  "15.0 МГц (~32.6 Гц, макс. плавность)",
+  "10.0 МГц (~21.7 Гц, мягкий)",
+  "8.6 МГц (~18.7 Гц, базовый)"
+};
+extern uint8_t g_lcdPclkIdx;
+
+// Мощность передатчика Wi-Fi (ниже мощность = меньше просадка 3.3В/5В на Sunton 7")
+#define WIFI_TX_COUNT 4
+static const char* const WIFI_TX_NAMES[WIFI_TX_COUNT] = {
+  "8.5 дБм (мин. пульсации питания)",
+  "11 дБм (баланс)",
+  "15 дБм (средняя)",
+  "19.5 дБм (максимум)"
+};
+extern uint8_t g_wifiTxIdx;
 
 // Сетевые настройки: DHCP или статический адрес (задаётся в веб-интерфейсе)
 struct NetCfg {
@@ -118,6 +231,9 @@ bool netParseIp(const char* s, uint32_t& out);
 void settingsSanitize(Settings& s);   // привести значения к допустимым
 void settingsLoad();
 void settingsSave();
+// Безопасное отложенное сохранение в NVS из веб-обработчиков и фоновых задач (фактическая запись идёт в loop())
+void settingsRequestSave();
+void settingsFlushIfNeeded();
 
 // Ночь ли в данную минуту суток (0..1439) по настройкам
 bool isNightMinutes(int minuteOfDay);
@@ -126,5 +242,9 @@ bool nightNow();
 
 // Подсветка
 void brightnessInit();
-void brightnessSetPercent(int percent);   // немедленно, независимо от времени суток
-void brightnessAuto();                    // по текущему времени: день или ночь
+void brightnessSetPercent(int percent);           // немедленно, независимо от времени суток
+void brightnessAuto(bool smooth = false);         // по текущему времени: день или ночь (smooth = плавно)
+void brightnessTick();                            // вызывать в loop() для плавного перехода яркости
+int  brightnessCurrentPercent();                  // текущая фактическая яркость, %
+void brightnessSetOff(bool off);                  // полное гашение подсветки (режим «Никого нет дома»)
+bool brightnessIsOff();

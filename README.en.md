@@ -1,155 +1,62 @@
-# SKYCAST — ESP32-S3 Weather Station (Sunton 7")
+# SKYCAST — ESP32-S3 Weather Station & Smart Display (Sunton 7")
 
-[Русская версия](README.md) · [English](README.en.md)
+[🇷🇺 Русский](README.md) · **🇬🇧 English**
 
-Firmware for a home weather station with a big 800×480 screen: current weather, 5-day forecast,
-Wi-Fi sensors, pressure history, clocks, alarm, Telegram bot and Home Assistant integration.
+[![Release](https://img.shields.io/github/v/release/skycast-project/skycast?style=flat-square&color=blue)](https://github.com/skycast-project/skycast/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE) [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-HACS-41BDF5?style=flat-square)](https://hacs.xyz) [![ESP32-S3](https://img.shields.io/badge/ESP32--S3-Sunton%207%22-red?style=flat-square)](https://github.com/skycast-project/skycast)
 
-![SKYCAST](docs/hero.jpg)
+**SKYCAST v4.1.0** is an open-source smart weather station & home dashboard firmware for the **Sunton ESP32-8048S070** (7" 800×480 RGB touch display, ESP32-S3 N16R8): **33 screens**, **5 weather themes**, **3 unified global UI themes**, 6 clock layouts (including Analog, Tear-Off Calendar, IN-14 Nixie Tubes, and Word Clock), zero-IP Wi-Fi sensors, barograph, NOAA Kp geomagnetic index, elevation-based pressure calibration, Home Assistant integration (HACS + MQTT), Telegram bot, and PSRAM-streamed web UI.
 
-## Screenshots
+![SKYCAST Live Sky](docs/screenshots/01-weather-live-sky.png)
 
-| Main screen | Second screen |
+## Screenshots (v4.1.0)
+
+| Live Sky (Sun Arc, Wind Compass, 5-Day) | Classic OLED (Smooth SF68 + Animated Icons) |
 |---|---|
-| ![Main](docs/screenshots/01-main-screen.jpg) | ![Second](docs/screenshots/02-second-screen.jpg) |
+| ![Live Sky](docs/screenshots/01-weather-live-sky.png) | ![Classic](docs/screenshots/02-weather-classic.png) |
 
-| "Home" screen | Big clock |
-|---|---|
-| ![Home](docs/screenshots/03-home-screen.jpg) | ![Clock](docs/screenshots/04-clock-floor.jpg) |
+| Weather PRO (24h Chart) | Weather Postcard | Smart Dashboard |
+|---|---|---|
+| ![PRO](docs/screenshots/03-weather-pro.png) | ![Postcard](docs/screenshots/04-weather-postcard.png) | ![Smart Dash](docs/screenshots/05-weather-smart-dash.png) |
 
-More clock styles: [classic](docs/screenshots/05-clock-classic.jpg) and [dot matrix](docs/screenshots/06-clock-dots.jpg).
+| Summary (Atmospheric Glass) | Clock PRO | Analog Clock | Nixie IN-14 |
+|---|---|---|---|
+| ![Summary](docs/screenshots/06-info-glass.png) | ![Clock PRO](docs/screenshots/07-clock-pro.png) | ![Analog](docs/screenshots/08-clock-analog.png) | ![Nixie](docs/screenshots/09-clock-nixie.png) |
 
-## Features
+| Home Microclimate (24h) | Smart Home & Timer | Calendar | Settings Menu |
+|---|---|---|---|
+| ![Home](docs/screenshots/10-home-charts.png) | ![Smart Home](docs/screenshots/11-smart-home.png) | ![Calendar](docs/screenshots/12-calendar.png) | ![Settings](docs/screenshots/14-settings-menu.png) |
 
-- **Main screen** — weather temperature, humidity/pressure, condition, 5-day forecast,
-  sunrise/sunset, scrolling ticker.
-- **Second screen** — clock, "Home" block (Wi-Fi sensors), "Street" block (weather),
-  precipitation probability, pressure history chart, moon phase, sunrise/sunset.
-- **"Home" screen** — three cards (temperature, humidity, pressure), each source is selected
-  separately in the web UI, chart for 3/6/12 hours.
-- **Clock screen** — large digits, 7 styles, weather beside.
-- **Animated weather icons** — frame set in LittleFS (15 icons × 8 phases).
-- **Moon phases** — 16 frames in LittleFS, drawn large on the second screen.
-- **Wi-Fi sensors** — HTTP push from external ESP sensors, "main"/"home" selection, staleness threshold.
-- **Weather sources** — OpenWeatherMap (default), Pirate Weather (by key).
-- **Web UI** — network, keys, brightness, clock settings; integrations, sensors, Telegram pages,
-  OTA firmware update.
-- **Home Assistant** — MQTT Discovery (sensors, buttons "Reboot", "Next screen", "Home screen",
-  "Big clock", brightness number) **and** a HACS integration that polls a local HTTP API.
-- **Telegram** — reports, commands, inline buttons.
-- **Alarm** — MP3 from SD card via I2S (MAX98357).
+## Key Features
 
-## Hardware
+- **33 touch screens** with swipe navigation, Quick Settings drawer, and Morning/Day/Night auto-carousel schedules.
+- **3 unified global UI themes**: *Atmospheric Glass*, *Dynamic Weather Backdrop*, and *Dark OLED Cockpit*.
+- **Zero-flicker RGB rendering**: PSRAM sprites + differential flush (`gfxPushSpriteDiff`), configurable RGB PCLK & Wi-Fi TX power.
+- **Weather & Astronomy**: direct Open-Meteo (free, no key + automatic fallback), OpenWeatherMap, Pirate Weather, local router proxy; solid solar trajectory arc with astronomical fallback, 16 moon phases, NOAA Kp index, clothing advice, and Open-Meteo elevation/sea-level pressure calibration.
+- **Night & Family modes**: smooth day↔night brightness, DND quiet hours, Red Night Filter, Child Lock (PIN), Away mode, family sticky notes from Telegram, shopping list, tasks, bills, world clock, and climate control.
+- **PSRAM-streamed Web UI**: live remote screen + touch (`/api/screenshot`, `/api/touch`), SD file manager, live event log, OTA updates with auto-rollback, and 1-click JSON backup/restore.
 
-- **Board**: Sunton ESP32-8048S070 (ESP32-S3 N16R8: 16 MB flash, 8 MB PSRAM), 7" 800×480 screen, GT911.
-- **Display**: RGB panel, LovyanGFX.
-- **Audio**: I2S → MAX98357 → P6 connector, optional SD card for MP3.
-- **Sensors**: external Wi-Fi sensors (BME280/BMP280 on the station itself was removed).
+## Prebuilt Binaries & Flashing
 
-## Build
-
-The project uses **pioarduino** (Arduino core 3.3.7):
+Download from **[Releases](https://github.com/skycast-project/skycast/releases)**:
+- **`skycast-4.1.0-ota.bin`** — upload via `/update` on an existing station (keeps settings & LittleFS).
+- **`skycast-4.1.0-full.bin`** — **full 16 MB flash image for a blank board** (bootloader + partitions + `boot_app0` + app + LittleFS `icons.bin`/`moon.bin`), flash at `0x0`.
+- **`skycast-sensor-esp8266-0x0.bin`** — zero-IP **ID-based Wi-Fi sensor** firmware for ESP8266 (flash at `0x0`).
+- **`skycast-sensor-esp32-0x0.bin`** / **`skycast-sensor-esp32-ota.bin`** — full (`0x0`) and OTA **ID-based Wi-Fi sensor** firmware for ESP32.
 
 ```bash
-platformio run -e skycast -t upload      # firmware
-platformio run -e skycast -t uploadfs    # file system: icons, moon, logo
+esptool --chip esp32s3 --baud 921600 write-flash 0x0 skycast-4.1.0-full.bin
 ```
 
-Environments: `skycast` (main) and `skycasttest` (minimal display test).
+## Home Assistant Integration (HACS v4.1.0)
 
-Flash layout — `partitions_16MB.csv`: two 6.5 MB application slots and a 3.6 MB LittleFS data partition.
+Install via **HACS → Integrations → Custom repositories** (`https://github.com/skycast-project/skycast`, category `Integration`), then add **SKYCAST Weather Station** in Home Assistant Settings.
 
-## Files in `data/`
-
-| File | Purpose |
-|---|---|
-| `icons.bin` | animated weather icons (`ICN1` format), 15 icons × 8 frames |
-| `moon.bin` | moon phases (`MOON` format), 16 frames 144×144 |
-| `logo.png` | logo (embedded into firmware separately, file is the source) |
-
-## Setup
-
-1. Flash firmware and file system.
-2. Connect to the station's access point on first boot (or to the same network).
-3. Open the web UI at the address printed in the log: `http://<ip>/`.
-4. Set Wi-Fi, OpenWeatherMap key (or Pirate Weather), coordinates, time zone.
-5. For Home Assistant — enable MQTT on the "Integrations" page.
-
-Web settings login — `admin`, the password is set on the "Integrations" page
-(empty password disables OTA updates).
-
-## SKYCAST Sensor (`skycast-sensor/`)
-
-Separate firmware for ESP8266 (Wemos D1 mini) or ESP32: it auto-detects connected sensors
-(BME280/BMP280 over I2C, DS18B20 over OneWire) and posts readings to the station once a minute
-over Wi-Fi (`POST /api/sensor`).
-
-Build: `cd skycast-sensor && pio run -e esp8266 -t upload` (or `-e esp32`).
-
-**Before building** create `skycast-sensor/src/secrets.h` with your values
-(this file is in `.gitignore` and never committed):
-
-```cpp
-#define WIFI_SSID    "your-wifi"
-#define WIFI_PASS    "your-password"
-#define STATION_HOST "192.168.1.100"
-#define STATION_PORT 80
-#define STATION_KEY  ""
-```
-
-Without this file the firmware builds with placeholders and will not connect.
-
-## Home Assistant: two ways
-
-### 1. MQTT Discovery (nothing to install)
-
-Enable MQTT on the station's "Integrations" page — entities appear automatically.
-Topics: `skycast/<mac>/...`, discovery — `homeassistant/...`.
-
-### 2. HACS integration (local HTTP API)
-
-Component `custom_components/skycast` polls the station directly over HTTP
-(`GET /api/state`), MQTT is not required.
-
-**Install via HACS:**
-
-1. HACS → "Integrations" → ⋮ → **Custom repositories**
-2. URL: `https://github.com/skycast-project/skycast`, category — **Integration**
-3. Install "SKYCAST Weather Station" → restart Home Assistant
-4. Settings → Devices & services → **Add integration** → "SKYCAST Weather Station"
-5. Enter the station IP (shown at the bottom of its screen)
-
-**Without HACS:** copy `custom_components/skycast` into `/config/custom_components/` and restart HA.
-
-**Control from Home Assistant:** buttons "Next screen", "Home screen", "Big clock", "Reboot"
-and a brightness slider (5–100 %). Commands go to `GET /api/cmd?c=<command>&v=<value>`.
-
-**Entities:** a SKYCAST device with temperature, feels-like, humidity, pressure, wind, direction,
-cloud cover, precipitation probability, condition, "Home" readings, plus per-sensor temperature
-and humidity for every Wi-Fi sensor, and 5-day forecast min/max/precipitation.
-
-**Station API:** `GET http://<ip>/api/state` — JSON with `weather` (current weather, 5-day forecast,
-precipitation probability) and `sensors` (main, home and all Wi-Fi sensors).
-
-## Project layout
-
-```
-custom_components/skycast/  Home Assistant integration (HACS)
-src/            station sources (screens, weather, sensors, integrations)
-skycast-sensor/ wireless sensor firmware (ESP8266/ESP32)
-data/           LittleFS assets
-hwtest/         separate display test
-partitions_16MB.csv
-platformio.ini
-```
-
-## Authors
-
-- **Andron65**
-- **Raven85V**
+- **Sensors**: outdoor & indoor climate, 5-day forecast, sunrise/sunset timestamps, Kp index, advice, Wi-Fi sensors (+ battery), public transit, AQI/CO₂/finance, active screen, Wi-Fi RSSI, and firmware diagnostics.
+- **Selects**: all **33 screens**, **5 weather themes**, **3 UI themes**, and **6 clock layouts**.
+- **Switches**: Away mode, DND, Red Night Filter, Child Lock.
+- **Buttons & Number**: live brightness slider (`5–100%`), quick actions, pressure calibration, kitchen timers (`5/10/15m` & stop), Telegram backup, reboot.
+- **Services**: `skycast.send_command`, `skycast.start_timer`, `skycast.add_shopping`, `skycast.add_todo`, `skycast.set_pinned_note`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Free to use, modify and distribute with attribution.
-Built on open-source libraries (LovyanGFX, ArduinoJson, ESPAsyncWebServer, PubSubClient,
-ESP32-audioI2S) — each with its own license.
+MIT — see [LICENSE](LICENSE). Changelog: [CHANGELOG.md](CHANGELOG.md).

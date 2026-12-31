@@ -1,4 +1,5 @@
 #include "web_ui.h"
+#include "web_psram.h"
 #include "dashboard.h"
 #include "web_brand.h"
 #include "api_state.h"
@@ -16,6 +17,14 @@
 #include "telegram.h"
 #include "wsensors.h"
 #include "transport.h"
+#include "smart_home.h"
+#include "extra_data.h"
+#include "v4_data.h"
+#include "backup.h"
+#include "ui_home.h"
+#include "lgfx_crowpanel.h"
+#include <esp_heap_caps.h>
+#include <memory>
 
 static AsyncWebServer server(80);
 static DNSServer dnsServer;
@@ -77,10 +86,10 @@ static void restartSoon(uint32_t ms) {
 }
 
 // ---------- страница ----------
-static String buildPage(const String& notice) {
+static PsramHtml buildPage(const String& notice) {
   const Settings& s = g_set;
-  String h;
-  h.reserve(10000);
+  PsramHtml h;
+  h.reserve(24576);
   h += F("<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'><link rel='icon' type='image/png' href='/logo.png'>"
          "<meta name='viewport' content='width=device-width,initial-scale=1'>"
          "<title>SKYCAST</title><style>"
@@ -100,10 +109,15 @@ static String buildPage(const String& notice) {
          "</style><link rel='stylesheet' href='/style.css'></head><body><div class='wrap'><nav class='nav'><a href='/'>🏠 Дашборд</a></nav><h1><img src='/logo.png' alt='' style='height:44px;vertical-align:middle;margin-right:12px;border-radius:8px'>SKYCAST</h1>");
   h += F("<div class='tiles'>"
          "<a class='tile' href='/settings/integrations'><b>Интеграции</b><span>MQTT, Народмон, пароль</span></a>"
+         "<a class='tile' href='/settings/smart'><b>Умный дом</b><span>6 кнопок + 4 плитки HA</span></a>"
+         "<a class='tile' href='/settings/v3'><b>Модули v3</b><span>камеры, QR, сеть, привычки, дайджест</span></a>"
+         "<a class='tile' href='/settings/v4'><b>Модули v4</b><span>покупки, семья, энергия, климат, DND, замок</span></a>"
+         "<a class='tile' href='/sd'><b>SD-карта</b><span>файлы, фото, будильники, MP3</span></a>"
+         "<a class='tile' href='/logs'><b>Журнал событий</b><span>живой лог станции в браузере</span></a>"
          "<a class='tile' href='/settings/receive'><b>Приём данных</b><span>в бегущую строку</span></a>"
          "<a class='tile' href='/settings/sensors'><b>Датчики по Wi-Fi</b><span>названия и поправки</span></a>"
          "<a class='tile' href='/settings/telegram'><b>Telegram</b><span>уведомления и команды</span></a>"
-         "<a class='tile' href='/update'><b>Обновление</b><span>прошивка по Wi-Fi</span></a>"
+         "<a class='tile' href='/update'><b>Обновление и бэкап</b><span>OTA, диагностика, JSON</span></a>"
          "</div>");
   if (notice.length()) h += "<div class='ok'>" + notice + "</div>";
   h += F("<form method='POST' action='/save'>");
@@ -115,6 +129,7 @@ static String buildPage(const String& notice) {
   h += row("Ночь начинается", timeField("nightStart", s.nightStart / 60, s.nightStart % 60));
   h += row("Ночь заканчивается", timeField("nightEnd", s.nightEnd / 60, s.nightEnd % 60));
   h += row("Ночью показывать экран часов", "<input type='checkbox' name='clockNight'" + chk(s.clockAtNight) + ">");
+  h += row("Плавная яркость день ↔ ночь", "<input type='checkbox' name='smoothBr'" + chk(g_smoothNightBr) + ">");
   {
     String fs = "<select name='clkFont'>";
     for (int i = 0; i < CLOCK_FONT_COUNT; i++) fs += String("<option value='") + i + "'" + (g_clockFont == i ? " selected" : "") + ">" + CLOCK_FONT_NAMES[i] + "</option>";
@@ -144,8 +159,46 @@ static String buildPage(const String& notice) {
     for (int i = 0; i < ICON_STYLE_COUNT; i++) is += String("<option value='") + i + "'" + (g_iconStyle == i ? " selected" : "") + ">" + ICON_STYLE_NAMES[i] + "</option>";
     is += "</select>";
     h += row("Иконки погоды", is);
+    String wt = "<select name='wxTheme'>";
+    for (int i = 0; i < WEATHER_THEME_COUNT; i++) wt += String("<option value='") + i + "'" + (g_weatherTheme == i ? " selected" : "") + ">" + WEATHER_THEME_NAMES[i] + "</option>";
+    wt += "</select>";
+    h += row("Стиль экрана погоды", wt);
+    String ut = "<select name='uiTheme'>";
+    for (int i = 0; i < UI_THEME_COUNT; i++) ut += String("<option value='") + i + "'" + (g_uiTheme == i ? " selected" : "") + ">" + UI_THEME_NAMES[i] + "</option>";
+    ut += "</select>";
+    h += row("Стиль остальных экранов", ut);
+    String pk = "<select name='lcdPclk'>";
+    for (int i = 0; i < LCD_PCLK_COUNT; i++) pk += String("<option value='") + i + "'" + (g_lcdPclkIdx == i ? " selected" : "") + ">" + LCD_PCLK_NAMES[i] + "</option>";
+    pk += "</select>";
+    h += row("Частота RGB-дисплея (антимерцание)", pk);
+    String tx = "<select name='wifiTx'>";
+    for (int i = 0; i < WIFI_TX_COUNT; i++) tx += String("<option value='") + i + "'" + (g_wifiTxIdx == i ? " selected" : "") + ">" + WIFI_TX_NAMES[i] + "</option>";
+    tx += "</select>";
+    h += row("Мощность Wi-Fi (меньше = стабильнее питание)", tx);
   }
   h += F("</fieldset>");
+
+  // --- карусель экранов ---
+  h += F("<fieldset><legend>Карусель экранов и автосмена</legend>"
+         "<input type='hidden' name='hasMask' value='1'>"
+         "<p class='hint'>Отметьте экраны, которые участвуют в свайпе и автосмене (главный экран «Погода» включён всегда).</p>");
+  for (int i = 1; i < SCR_COUNT; i++) {
+    bool en = (g_screenMask & (1ULL << i)) != 0;
+    h += row(SCREEN_NAMES[i], String("<input type='checkbox' name='scr") + i + "'" + chk(en) + ">");
+  }
+  h += row("Автосмена экранов, сек (0 = выкл, 15..600)", numField("autocar", g_autoCarouselSec, 0, 600));
+  h += F("<p class='hint'>При касании экрана автосмена ставится на паузу на 60 секунд.</p></fieldset>");
+
+  // --- пользовательские даты календаря ---
+  h += F("<fieldset><legend>События настенного календаря (до 8 дат)</legend>"
+         "<input type='hidden' name='hasCal' value='1'>"
+         "<table><tr><td>День</td><td>Мес</td><td>Название (до 27 симв.)</td></tr>");
+  for (int i = 0; i < CAL_EVENT_MAX; i++) {
+    h += String("<tr><td><input type='number' name='calD") + i + "' value='" + g_calEvents[i].day + "' min='0' max='31' style='width:62px'></td>"
+         "<td><input type='number' name='calM" + i + "' value='" + g_calEvents[i].month + "' min='0' max='12' style='width:62px'></td>"
+         "<td><input type='text' name='calT" + i + "' value='" + esc(g_calEvents[i].title) + "' maxlength='27' placeholder='День рождения...' style='max-width:100%;width:100%'></td></tr>";
+  }
+  h += F("</table><p class='hint'>День = 0 — слот пуст. Даты отмечаются на экране «Календарь» с обратным отсчётом.</p></fieldset>");
 
   // --- бегущая строка на экране часов ---
   h += F("<fieldset><legend>Бегущая строка (экран часов)</legend><table>"
@@ -158,6 +211,26 @@ static String buildPage(const String& notice) {
     h += String("</td><td><input type='color' name='lnC") + i + "' value='" + hex + "'></td></tr>";
   }
   h += F("</table></fieldset>");
+
+  // --- автокорректировка давления по высоте и координатам ---
+  {
+    V4PresCal pc; v4PresGet(pc);
+    h += F("<fieldset><legend>Корректировка давления (высота и координаты)</legend>");
+    h += String("<p class='hint'>Координаты: <b>") + String(s.lat, 4) + ", " + String(s.lon, 4) + "</b>"
+         + (isfinite(pc.elevM) ? (" • Высота по Open-Meteo: <b>" + String(pc.elevM, 0) + " м</b>") : " • Высота ещё не запрошена")
+         + (isfinite(pc.inetMslHpa) ? (" • Эталон (море): <b>" + String(pc.inetMslHpa * 0.750062f, 1) + " мм</b>") : "")
+         + "</p>";
+    h += String("<p class='hint'>Статус: <b>") + esc(pc.status) + "</b></p>";
+    String pm = "<select name='presMode'>";
+    pm += String("<option value='0'") + (pc.mode == 0 ? " selected" : "") + ">Выкл (сырое с датчика)</option>";
+    pm += String("<option value='1'") + (pc.mode == 1 ? " selected" : "") + ">По высоте к уровню моря (Open-Meteo)</option>";
+    pm += String("<option value='2'") + (pc.mode == 2 ? " selected" : "") + ">Авто-калибровка по эталону интернета</option>";
+    pm += "</select>";
+    h += row("Режим корректировки давления", pm);
+    h += row("Добавка высоты (этаж, м)", numField("presFloor", pc.floorM, -50, 300));
+    h += row("Ручная тонкая поправка, мм рт.ст.", floatField("presMan", pc.manualMm, -30, 30));
+    h += F("<button type='button' onclick=\"fetch('/api/pres/cal',{method:'POST'}).then(()=>location.reload())\" style='background:#1f6f54;padding:10px;font-size:14px'>🌐 Определить высоту и откалибровать сейчас</button></fieldset>");
+  }
 
   // --- комнатный датчик ---
   h += F("<fieldset><legend>Датчик в комнате</legend>");
@@ -226,8 +299,10 @@ static String buildPage(const String& notice) {
   h += row("DNS", "<input type='text' name='dns' value='" + esc(g_net.dns) + "' placeholder='192.168.1.1'>");
   h += row("Ключ OpenWeatherMap", "<input type='password' name='owm' placeholder='не менять'>");
 h += row("Источник погоды", "<select name='wxsrc'>" +
-    String("<option value='0'") + (s.wxSrc == 0 ? " selected" : "") + ">OpenWeatherMap</option>" +
+    String("<option value='0'") + (s.wxSrc == 0 ? " selected" : "") + ">OpenWeatherMap (резерв Open-Meteo)</option>" +
     String("<option value='1'") + (s.wxSrc == 1 ? " selected" : "") + ">Pirate Weather (ключ)</option>" +
+    String("<option value='2'") + (s.wxSrc == 2 ? " selected" : "") + ">Роутер (Open-Meteo)</option>" +
+    String("<option value='3'") + (s.wxSrc == 3 ? " selected" : "") + ">Open-Meteo (бесплатно, без ключа)</option>" +
     "</select>");
   h += row("Ключ Pirate Weather", "<input type='password' name='pwkey' placeholder='не менять'>");
 h += row("Город (подпись)", "<input type='text' name='city' value='" + esc(s.city) + "'>");
@@ -249,7 +324,7 @@ h += row("Город (подпись)", "<input type='text' name='city' value='"
 static void handleRoot(AsyncWebServerRequest* r) {
   if (!portalActive && !integrationsAuth(r)) return;
   String notice = r->hasParam("ok") ? "Сохранено" : "";
-  r->send(200, "text/html; charset=utf-8", buildPage(notice));
+  buildPage(notice).send(r);
 }
 
 static void handleSave(AsyncWebServerRequest* r) {
@@ -268,10 +343,57 @@ static void handleSave(AsyncWebServerRequest* r) {
   s.brDay = I("brDay", s.brDay, 5, 100);
   s.brNight = I("brNight", s.brNight, 5, 100);
   s.clockAtNight = has("clockNight");
+  g_smoothNightBr = has("smoothBr");
   g_clockFont = (uint8_t)I("clkFont", g_clockFont, 0, CLOCK_FONT_COUNT - 1);
   g_clockLayout = (uint8_t)I("clkLay", g_clockLayout, 0, CLOCK_LAYOUT_COUNT - 1);
   iconsSetStyle((uint8_t)I("iconStyle", g_iconStyle, 0, ICON_STYLE_COUNT - 1));
+  g_weatherTheme = (uint8_t)I("wxTheme", g_weatherTheme, 0, WEATHER_THEME_COUNT - 1);
+  if (has("uiTheme")) g_uiTheme = (uint8_t)I("uiTheme", g_uiTheme, 0, UI_THEME_COUNT - 1);
+  if (has("lcdPclk")) {
+    uint8_t np = (uint8_t)I("lcdPclk", g_lcdPclkIdx, 0, LCD_PCLK_COUNT - 1);
+    if (np != g_lcdPclkIdx) { g_lcdPclkIdx = np; needRestart = true; }
+  }
+  if (has("wifiTx")) {
+    uint8_t nt = (uint8_t)I("wifiTx", g_wifiTxIdx, 0, WIFI_TX_COUNT - 1);
+    if (nt != g_wifiTxIdx) {
+      g_wifiTxIdx = nt;
+      static const wifi_power_t kPwr[WIFI_TX_COUNT] = {
+        WIFI_POWER_8_5dBm, WIFI_POWER_11dBm, WIFI_POWER_15dBm, WIFI_POWER_19_5dBm
+      };
+      WiFi.setTxPower(kPwr[g_wifiTxIdx]);
+    }
+  }
   g_textFont = (uint8_t)I("textFont", g_textFont, 0, TEXT_FONT_COUNT - 1);
+  if (has("hasMask")) {
+    uint64_t mask = 1ULL;  // SCR_MAIN всегда включён
+    for (int i = 1; i < SCR_COUNT; i++) {
+      String kn = String("scr") + i;
+      if (has(kn.c_str())) mask |= (1ULL << i);
+    }
+    g_screenMask = mask;
+  }
+  if (has("autocar")) {
+    int ac = I("autocar", g_autoCarouselSec, 0, 600);
+    if (ac > 0 && ac < 15) ac = 15;
+    g_autoCarouselSec = (uint16_t)ac;
+  }
+  if (has("hasCal")) {
+    for (int i = 0; i < CAL_EVENT_MAX; i++) {
+      int d = I((String("calD") + i).c_str(), 0, 0, 31);
+      int m = I((String("calM") + i).c_str(), 0, 0, 12);
+      String t = P((String("calT") + i).c_str());
+      t.trim();
+      if (d < 1 || m < 1) {
+        g_calEvents[i].day = 0;
+        g_calEvents[i].month = 0;
+        g_calEvents[i].title[0] = '\0';
+      } else {
+        g_calEvents[i].day = (uint8_t)d;
+        g_calEvents[i].month = (uint8_t)m;
+        strlcpy(g_calEvents[i].title, t.c_str(), sizeof(g_calEvents[i].title));
+      }
+    }
+  }
   {
     const char* key[5] = {"clkCol", "dCol", "wdCol", "mCol", "sCol"};
     uint32_t* val[5] = {&g_clockColor, &g_dateColor, &g_weekdayColor, &g_monthColor, &g_secColor};
@@ -286,6 +408,13 @@ static void handleSave(AsyncWebServerRequest* r) {
 
   // число из формы: на русской клавиатуре вводят запятую ("59,437"), а toFloat() читает только до неё
   auto NUM = [&](const char* n) -> float { String v = P(n); v.trim(); v.replace(",", "."); return v.toFloat(); };
+  if (has("presMode")) {
+    V4PresCal pc; v4PresGet(pc);
+    uint8_t pm = (uint8_t)I("presMode", pc.mode, 0, 2);
+    int16_t pf = (int16_t)I("presFloor", pc.floorM, -50, 300);
+    float   pmm = P("presMan").length() ? NUM("presMan") : pc.manualMm;
+    v4PresSetCfg(pm, pf, pmm);
+  }
   if (P("tOff").length()) s.tempOff = NUM("tOff");
   if (P("hOff").length()) s.humOff = NUM("hOff");
   if (P("pOff").length()) s.presOffMm = NUM("pOff");
@@ -340,7 +469,7 @@ static void handleSave(AsyncWebServerRequest* r) {
   String owm = P("owm");
   owm.trim();
   if (owm.length()) strlcpy(s.owmKey, owm.c_str(), sizeof(s.owmKey));
-  if (P("wxsrc").length()) s.wxSrc = (uint8_t)I("wxsrc", s.wxSrc, 0, 1);
+  if (P("wxsrc").length()) s.wxSrc = (uint8_t)I("wxsrc", s.wxSrc, 0, 3);
   if (P("pwkey").length()) strlcpy(s.pwKey, P("pwkey").c_str(), sizeof(s.pwKey));
   String city = P("city");
   city.trim();
@@ -352,8 +481,7 @@ static void handleSave(AsyncWebServerRequest* r) {
 
   settingsSanitize(s);
   g_set = s;
-  settingsSave();
-  brightnessAuto();
+  settingsRequestSave();
 
   if (needRestart || portalActive) {
     r->send(200, "text/html; charset=utf-8",
@@ -361,7 +489,7 @@ static void handleSave(AsyncWebServerRequest* r) {
             "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
             "<body style='font-family:sans-serif;background:#111;color:#eee;padding:24px'>"
             "<h2>Сохранено</h2><p>Станция перезагружается и подключается к сети. "
-            "Через полминуты откройте её адрес снова.</p><script>(function(){var cs=document.querySelectorAll('.card,fieldset');for(var i=0;i<cs.length;i++){var c=cs[i];if(!c.querySelector('input,select,textarea'))continue;var b=document.createElement('button');b.type='submit';b.textContent='Сохранить';b.style.cssText='width:auto;margin-top:10px;padding:5px 12px;font-size:12px;border-radius:6px;border:0;background:#2b6cb0;color:#fff;cursor:pointer';b.onclick=function(ev){var fr=this.closest('form');if(fr&&!fr.id){ev.preventDefault();fr.submit();}};c.appendChild(b);}})();</script></body></html>");
+            "Через полминуты откройте её адрес снова.</p></body></html>");
     restartSoon(1500);
   } else {
     r->redirect("/settings?ok=1");
@@ -376,7 +504,7 @@ static void handleReboot(AsyncWebServerRequest* r) {
           "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
           "<body style='font-family:sans-serif;background:#111;color:#eee;padding:24px'>"
           "<h2>Перезагрузка</h2><p>Станция перезагружается. Через полминуты откройте её адрес снова.</p>"
-          "<script>(function(){var cs=document.querySelectorAll('.card,fieldset');for(var i=0;i<cs.length;i++){var c=cs[i];if(!c.querySelector('input,select,textarea'))continue;var b=document.createElement('button');b.type='submit';b.textContent='Сохранить';b.style.cssText='width:auto;margin-top:10px;padding:5px 12px;font-size:12px;border-radius:6px;border:0;background:#2b6cb0;color:#fff;cursor:pointer';b.onclick=function(ev){var fr=this.closest('form');if(fr&&!fr.id){ev.preventDefault();fr.submit();}};c.appendChild(b);}})();</script></body></html>");
+          "</body></html>");
   restartSoon(1200);
 }
 
@@ -384,10 +512,8 @@ static void handleReboot(AsyncWebServerRequest* r) {
 void webUiBegin() {
   if (serverStarted) return;
   auto serveLogo = [](AsyncWebServerRequest* r) {
-    // логотип отдаём из прошивки: файловая система занята иконками и луной
-    AsyncWebServerResponse* res = r->beginResponse_P(200, "image/png", LOGO_PNG, LOGO_PNG_LEN);
-    res->addHeader("Cache-Control", "public, max-age=86400");
-    r->send(res);
+    // логотип отдаём из прошивки без копии в DRAM
+    webSendStatic(r, "image/png", LOGO_PNG, LOGO_PNG_LEN, true);
   };
   server.on("/api/cmd", HTTP_GET, [](AsyncWebServerRequest* r) {
     if (!portalActive && !integrationsAuth(r)) return;
@@ -404,10 +530,126 @@ void webUiBegin() {
     else if (c == "clock_wx") cmd = IG_CMD_CLOCK_WX;
     else if (c == "clock_pro") cmd = IG_CMD_CLOCK_PRO;
     else if (c == "bus") cmd = IG_CMD_BUS;
+    else if (c == "smart") cmd = IG_CMD_SMART;
+    else if (c == "rooms") cmd = IG_CMD_ROOMS;
+    else if (c == "hourly") cmd = IG_CMD_HOURLY;
+    else if (c == "calendar") cmd = IG_CMD_CALENDAR;
+    else if (c == "alarms") cmd = IG_CMD_ALARMS;
+    else if (c == "media") cmd = IG_CMD_MEDIA;
+    else if (c == "photo") cmd = IG_CMD_PHOTO;
+    else if (c == "notes") cmd = IG_CMD_NOTES;
+    else if (c == "air") cmd = IG_CMD_AIR;
+    else if (c == "cam") cmd = IG_CMD_CAM;
+    else if (c == "cam_pop") cmd = IG_CMD_CAM_POP;
+    else if (c == "lamp") cmd = IG_CMD_LAMP;
+    else if (c == "net") cmd = IG_CMD_NET;
+    else if (c == "radar") cmd = IG_CMD_RADAR;
+    else if (c == "plan") cmd = IG_CMD_PLAN;
+    else if (c == "habits") cmd = IG_CMD_HABITS;
+    else if (c == "finance") cmd = IG_CMD_FINANCE;
+    else if (c == "qr") cmd = IG_CMD_QR;
+    else if (c == "doodle") cmd = IG_CMD_DOODLE;
+    else if (c == "focus") cmd = IG_CMD_FOCUS;
+    else if (c == "shop") cmd = IG_CMD_SHOP;
+    else if (c == "family") cmd = IG_CMD_FAMILY;
+    else if (c == "energy") cmd = IG_CMD_ENERGY;
+    else if (c == "schedule") cmd = IG_CMD_SCHEDULE;
+    else if (c == "climate") cmd = IG_CMD_CLIMATE;
+    else if (c == "world") cmd = IG_CMD_WORLD;
+    else if (c == "diag") cmd = IG_CMD_DIAG;
+    else if (c == "drawer") cmd = IG_CMD_DRAWER;
+    else if (c == "settings") cmd = IG_CMD_SETTINGS;
+    else if (c == "tgbackup") cmd = IG_CMD_TGBACKUP;
+    else if (c == "dnd") { cmd = IG_CMD_DND; if (!r->hasParam("v")) v = -1; }
+    else if (c == "lock") { cmd = IG_CMD_LOCK; if (!r->hasParam("v")) v = -1; }
+    else if (c == "red") { cmd = IG_CMD_RED; if (!r->hasParam("v")) v = -1; }
+    else if (c == "away") {
+      cmd = IG_CMD_AWAY;
+      if (!r->hasParam("v")) v = -1;
+    }
+    else if (c == "morning") cmd = IG_CMD_MORNING;
+    else if (c == "timer") cmd = IG_CMD_TIMER;
+    else if (c == "wxtheme") cmd = IG_CMD_WXTHEME;
+    else if (c == "uitheme") { cmd = IG_CMD_UITHEME; if (!r->hasParam("v")) v = -1; }
+    else if (c == "clklay") cmd = IG_CMD_CLKLAY;
     else if (c == "brightness") cmd = IG_CMD_BRIGHT;
     if (cmd == IG_CMD_NONE) { r->send(400, "application/json", "{\"ok\":false,\"error\":\"unknown command\"}"); return; }
     integrationsQueueCommand(cmd, v);
     r->send(200, "application/json", "{\"ok\":true}");
+  });
+  server.on("/api/history", HTTP_GET, [](AsyncWebServerRequest* r) {
+    if (!portalActive && !integrationsAuth(r)) return;
+    int m = r->hasParam("m") ? r->getParam("m")->value().toInt() : 0;
+    int h = r->hasParam("h") ? r->getParam("h")->value().toInt() : 24;
+    webSendPsram(r, 200, "application/json", uiHomeHistoryJson(m, h));
+  });
+  server.on("/api/screenshot", HTTP_GET, [](AsyncWebServerRequest* r) {
+    if (!portalActive && !integrationsAuth(r)) return;
+    struct ShotState {
+      uint8_t        hdr[54];
+      int            cachedY;
+      lgfx::rgb565_t line565[800];
+      uint8_t        rowBuf[2400];
+    };
+    static constexpr uint32_t kW = 800, kH = 480, kRowBytes = kW * 3, kImgBytes = kRowBytes * kH, kTotal = 54 + kImgBytes;
+    ShotState* raw = (ShotState*)heap_caps_malloc(sizeof(ShotState), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!raw) raw = (ShotState*)malloc(sizeof(ShotState));
+    if (!raw) { r->send(503, "text/plain", "OOM"); return; }
+    memset(raw->hdr, 0, sizeof(raw->hdr));
+    raw->cachedY = -1;
+    auto put16 = [](uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; };
+    auto put32 = [](uint8_t* p, uint32_t v) {
+      p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF;
+    };
+    raw->hdr[0] = 'B'; raw->hdr[1] = 'M';
+    put32(raw->hdr + 2,  kTotal);
+    put32(raw->hdr + 10, 54);
+    put32(raw->hdr + 14, 40);
+    put32(raw->hdr + 18, kW);
+    put32(raw->hdr + 22, kH);
+    put16(raw->hdr + 26, 1);
+    put16(raw->hdr + 28, 24);
+    put32(raw->hdr + 34, kImgBytes);
+    put32(raw->hdr + 38, 2835);
+    put32(raw->hdr + 42, 2835);
+
+    std::shared_ptr<ShotState> st(raw, [](ShotState* p) { heap_caps_free(p); });
+    AsyncWebServerResponse* res = r->beginResponse("image/bmp", kTotal,
+      [st](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
+        if (index >= kTotal) return 0;
+        size_t written = 0;
+        while (written < maxLen && (index + written) < kTotal) {
+          size_t pos = index + written;
+          if (pos < 54) {
+            size_t n = 54 - pos;
+            if (n > maxLen - written) n = maxLen - written;
+            memcpy(buffer + written, st->hdr + pos, n);
+            written += n;
+          } else {
+            size_t pxOff  = pos - 54;
+            int    bmpRow = (int)(pxOff / kRowBytes);
+            size_t rowOff = pxOff % kRowBytes;
+            int    y      = (int)(kH - 1) - bmpRow;
+            if (st->cachedY != y) {
+              gfx.readRect(0, y, kW, 1, st->line565);
+              for (uint32_t x = 0; x < kW; x++) {
+                st->rowBuf[x * 3 + 0] = st->line565[x].B8();
+                st->rowBuf[x * 3 + 1] = st->line565[x].G8();
+                st->rowBuf[x * 3 + 2] = st->line565[x].R8();
+              }
+              st->cachedY = y;
+            }
+            size_t n = kRowBytes - rowOff;
+            if (n > maxLen - written) n = maxLen - written;
+            memcpy(buffer + written, st->rowBuf + rowOff, n);
+            written += n;
+          }
+        }
+        return written;
+      });
+    res->addHeader("Cache-Control", "no-store");
+    res->addHeader("Content-Disposition", "inline; filename=\"skycast_screen.bmp\"");
+    r->send(res);
   });
   server.on("/api/bus", HTTP_POST, [](AsyncWebServerRequest* r) {
     if (!portalActive && !integrationsAuth(r)) return;
@@ -418,13 +660,13 @@ void webUiBegin() {
     s1.trim(); s2.trim(); s3.trim();
     String bh = q("bushost");
     bh.trim();
-    if (bh.length() && bh != g_bus.host) { strlcpy(g_bus.host, bh.c_str(), sizeof(g_bus.host)); settingsSave(); }
+    if (bh.length() && bh != g_bus.host) { strlcpy(g_bus.host, bh.c_str(), sizeof(g_bus.host)); settingsRequestSave(); }
     String bc = q("buscity");
     bc.trim();
-    if (bc.length() && bc != g_bus.city) { strlcpy(g_bus.city, bc.c_str(), sizeof(g_bus.city)); settingsSave(); }
+    if (bc.length() && bc != g_bus.city) { strlcpy(g_bus.city, bc.c_str(), sizeof(g_bus.city)); settingsRequestSave(); }
     if (q("busport").length()) {
       uint16_t bp = (uint16_t)q("busport").toInt();
-      if (bp && bp != g_bus.port) { g_bus.port = bp; settingsSave(); }
+      if (bp && bp != g_bus.port) { g_bus.port = bp; settingsRequestSave(); }
     }
     String mode = q("mode");
     if (mode.length()) transportSetDirect(mode == "direct");
@@ -444,9 +686,14 @@ void webUiBegin() {
     transportForceRefresh();
     r->send(200, "application/json", "{\"ok\":true}");
   });
+  server.on("/api/pres/cal", HTTP_POST, [](AsyncWebServerRequest* r) {
+    if (!portalActive && !integrationsAuth(r)) return;
+    v4PresRequestFetch();
+    r->send(200, "application/json", "{\"ok\":true}");
+  });
   server.on("/api/state", HTTP_GET, [](AsyncWebServerRequest* r) {
     if (!portalActive && !integrationsAuth(r)) return;
-    r->send(200, "application/json", apiStateJson());
+    webSendPsram(r, 200, "application/json", apiStateJson());
   });
   server.on("/logo.png", HTTP_GET, serveLogo);
   server.on("/favicon.ico", HTTP_GET, serveLogo);   // часть браузеров просит его напрямую
@@ -454,16 +701,26 @@ void webUiBegin() {
   server.on(AsyncURIMatcher::exact("/settings"), HTTP_GET, handleRoot);
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
     if (portalActive) { handleRoot(r); return; }
-    if (integrationsAuth(r)) r->send(200, "text/html; charset=utf-8", DASHBOARD);
+    if (integrationsAuth(r)) webSendStatic(r, "text/html; charset=utf-8", DASHBOARD, sizeof(DASHBOARD) - 1, false);
   });
-  server.on("/style.css", HTTP_GET, [](AsyncWebServerRequest* r) { r->send(200, "text/css", STYLE_CSS); });
-  server.on("/pixelhub.jpg", HTTP_GET, [](AsyncWebServerRequest* r) { r->send_P(200, "image/jpeg", pixelhubJpeg, sizeof(pixelhubJpeg)); });
-  server.on("/skycast.jpg", HTTP_GET, [](AsyncWebServerRequest* r) { r->send_P(200, "image/jpeg", skycastJpeg, sizeof(skycastJpeg)); });
+  server.on("/style.css", HTTP_GET, [](AsyncWebServerRequest* r) {
+    webSendStatic(r, "text/css; charset=utf-8", STYLE_CSS, sizeof(STYLE_CSS) - 1, true);
+  });
+  server.on("/pixelhub.jpg", HTTP_GET, [](AsyncWebServerRequest* r) {
+    webSendStatic(r, "image/jpeg", pixelhubJpeg, sizeof(pixelhubJpeg), true);
+  });
+  server.on("/skycast.jpg", HTTP_GET, [](AsyncWebServerRequest* r) {
+    webSendStatic(r, "image/jpeg", skycastJpeg, sizeof(skycastJpeg), true);
+  });
   server.on("/save", HTTP_POST, handleSave);
   server.on("/reboot", HTTP_POST, handleReboot);
   integrationsRegisterWeb(server);   // /settings/integrations и /settings/receive
+  smartRegisterWeb(server);          // /settings/smart, /api/smart, /api/timer
+  extraRegisterWeb(server);          // /settings/v3, /api/v3, /api/todo, /api/habit, /api/away, /api/touch, /api/pomodoro
+  v4RegisterWeb(server);             // /settings/v4, /sd, /logs, /api/v4/*, /api/sd/*, /api/logs
   wsensorsRegisterWeb(server);       // /api/sensor и /settings/sensors (датчики по Wi-Fi)
   telegramRegisterWeb(server);       // /settings/telegram (бот: уведомления и команды)
+  backupRegisterWeb(server);         // /api/backup (полный JSON экспорт/импорт)
   otaRegisterWeb(server);            // /update (обновление прошивки по Wi-Fi, только с паролем)
   server.begin();
   serverStarted = true;
