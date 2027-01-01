@@ -3,6 +3,10 @@
 #include "settings.h"
 #include "lgfx_crowpanel.h"
 #include "config.h"
+#include "v4_data.h"
+#include "alarm.h"
+#include "transport.h"
+#include "audio_engine.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +39,12 @@ uint32_t uiStyleSig() {
   uint32_t s = ((uint32_t)g_uiTheme & 0x07U);
   if (g_uiTheme == 1) s |= ((uint32_t)s_skyKind << 4);
   if (g_nightRedActive) s |= 0x80000000U;
+  if (v4DynamicIslandEnabled()) {
+    uint32_t rem = 0, tot = 0;
+    if (audioIsSpeaking()) s |= 0x0100U;
+    if (timerIsRunning(rem, tot)) s ^= ((rem & 0xFFFU) << 12) | 0x0200U;
+    else if (timerIsRinging()) s |= 0x0400U;
+  }
   return s;
 }
 
@@ -153,9 +163,16 @@ void uiStyleBtn(LGFX_Sprite& spr, int x, int y, int w, int h, int r, bool active
 void uiStyleHeader(LGFX_Sprite& spr, const char* title, const char* rightBtn, uint16_t acc) {
   uiStyleBg(spr, acc);
 
+  // Живая капсула событий Dynamic Island в свободной центральной зоне шапки (рисуем сначала, чтобы заголовок подстроился)
+  bool hasIsland = uiStyleDrawDynamicIsland(spr, true);
+
   // Деликатная акцентная метка слева от заголовка
   spr.fillRoundRect(24, 19, 5, 24, 2, acc ? acc : ST_CYAN);
-  sfDraw(spr, SF26, title, 38, 17, ST_TEXT, SF_TL);
+  if (hasIsland) {
+    sfDrawFit(spr, title, 38, 31, 294, ST_TEXT, SF_ML, SF26, SF20, SF15);
+  } else {
+    sfDrawFit(spr, title, 38, 31, 530, ST_TEXT, SF_ML, SF26, SF20, SF15);
+  }
 
   tm t{};
   if (localTimeNow(&t)) {
@@ -176,6 +193,93 @@ void uiStyleHeader(LGFX_Sprite& spr, const char* title, const char* rightBtn, ui
   } else {
     sfFillGlassRoundRect(spr, 24, 59, 752, 1, 0, TFT_WHITE, 42, 0, 0);
   }
+}
+
+bool uiStyleDrawDynamicIsland(LGFX_Sprite& spr, bool compactHeader) {
+  if (!v4DynamicIslandEnabled() || sfNavToastActive()) return false;
+
+  char leftTxt[68] = "";
+  char rightTxt[28] = "";
+  uint16_t dotCol = ST_CYAN;
+  uint16_t rCol   = ST_GOLD;
+
+  uint32_t rem = 0, tot = 0;
+  char tLbl[32] = "";
+  if (audioIsSpeaking()) {
+    strlcpy(leftTxt, "Голосовой брифинг", sizeof(leftTxt));
+    strlcpy(rightTxt, "ЭФИР", sizeof(rightTxt));
+    dotCol = ST_CYAN;
+    rCol   = ST_CYAN;
+  } else if (timerIsRinging()) {
+    strlcpy(leftTxt, timerLabel()[0] ? timerLabel() : "Таймер", sizeof(leftTxt));
+    strlcpy(rightTxt, "ГОТОВО!", sizeof(rightTxt));
+    dotCol = ST_ERR;
+    rCol   = ST_ERR;
+  } else if (timerIsRunning(rem, tot, tLbl, sizeof(tLbl))) {
+    snprintf(leftTxt, sizeof(leftTxt), "Таймер%s%s", tLbl[0] ? " · " : "", tLbl);
+    snprintf(rightTxt, sizeof(rightTxt), "%02lu:%02lu",
+             (unsigned long)(rem / 60UL), (unsigned long)(rem % 60UL));
+    dotCol = ST_ORG;
+    rCol   = ST_GOLD;
+  } else {
+    int snoozeSec = 0;
+    if (alarmIsSnoozed(snoozeSec)) {
+      strlcpy(leftTxt, "Будильник отложен", sizeof(leftTxt));
+      snprintf(rightTxt, sizeof(rightTxt), "%02d:%02d", snoozeSec / 60, snoozeSec % 60);
+      dotCol = ST_GOLD;
+      rCol   = ST_GOLD;
+    } else {
+      char bNum[16] = "", bStop[32] = "";
+      int bMin = 999;
+      if (transportNextBus(bNum, sizeof(bNum), bStop, sizeof(bStop), bMin) && bMin <= 5) {
+        if (compactHeader) snprintf(leftTxt, sizeof(leftTxt), "Авт. %s", bNum);
+        else               snprintf(leftTxt, sizeof(leftTxt), "Авт. %s · %s", bNum, bStop);
+        if (bMin <= 0) strlcpy(rightTxt, "прибывает", sizeof(rightTxt));
+        else           snprintf(rightTxt, sizeof(rightTxt), "через %d мин", bMin);
+        dotCol = ST_OK;
+        rCol   = ST_CYAN;
+      } else {
+        V4Sticker stk;
+        v4StickerGet(stk);
+        if (stk.active && stk.text[0]) {
+          snprintf(leftTxt, sizeof(leftTxt), "%s: %s",
+                   stk.sender[0] ? stk.sender : "Стикер", stk.text);
+          strlcpy(rightTxt, stk.timeStr[0] ? stk.timeStr : "TG", sizeof(rightTxt));
+          dotCol = ST_GOLD;
+          rCol   = ST_OK;
+        }
+      }
+    }
+  }
+
+  if (!leftTxt[0]) return false;
+
+  const int h = compactHeader ? 28 : 34;
+  const int y = compactHeader ? 16 : 10;
+  int maxW = compactHeader ? 236 : 510;
+  int rw = sfTextWidth(compactHeader ? SF12 : SF15, rightTxt);
+  int lw = sfTextWidth(compactHeader ? SF12 : SF15, leftTxt);
+  int w = 34 + lw + 18 + rw + 16;
+  if (w > maxW) w = maxW;
+  if (w < (compactHeader ? 164 : 280)) w = compactHeader ? 164 : 280;
+  int x = compactHeader ? (460 - w / 2) : (400 - w / 2);
+  if (compactHeader && x < 342) x = 342;
+  if (compactHeader && x + w > 584) w = 584 - x;
+
+  sfFillGlassRoundRect(spr, x, y, w, h, h / 2, ST_RGB16(5, 9, 18), 228, dotCol, 196);
+  const int cy = y + h / 2;
+  sfFillAlphaCircle(spr, x + 15, cy, 7, dotCol, 90);
+  spr.fillCircle(x + 15, cy, 4, dotCol);
+
+  SfFontId f = compactHeader ? SF12 : SF15;
+  int rUsed = sfDraw(spr, f, rightTxt, x + w - 13, cy, rCol, SF_MR);
+  int lMaxW = w - 34 - rUsed - 16;
+  if (lMaxW > 30) {
+    spr.setClipRect(x + 25, y + 2, lMaxW, h - 4);
+    sfDrawFit(spr, leftTxt, x + 26, cy, lMaxW, ST_TEXT, SF_ML, f, SF12, SF12);
+    spr.clearClipRect();
+  }
+  return true;
 }
 
 // ---------- Богатые многослойные векторные иконки погоды ----------

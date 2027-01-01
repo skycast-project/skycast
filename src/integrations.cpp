@@ -311,6 +311,14 @@ static void mqttOnMessage(char *topic, uint8_t *payload, unsigned int len) {
       else if (what == "info")      pushCmdLocked(IG_CMD_INFO);
       else if (what == "wxtheme")   pushCmdLocked(IG_CMD_WXTHEME, v.length() ? v.toInt() : -1);
       else if (what == "clklay")    pushCmdLocked(IG_CMD_CLKLAY, v.length() ? v.toInt() : -1);
+      else if (what == "fireworks") pushCmdLocked(IG_CMD_FIREWORKS, v.length() ? v.toInt() : 0);
+      else if (what == "speak")     pushCmdLocked(IG_CMD_SPEAK, v.length() ? v.toInt() : 0);
+      else if (what == "ios_style") pushCmdLocked(IG_CMD_IOS_STYLE, v.length() ? v.toInt() : -1);
+      else if (what == "ios_night") {
+        String vl = v; vl.toLowerCase();
+        int nv = vl.length() ? ((vl == "1" || vl == "on" || vl == "true") ? 1 : 0) : -1;
+        pushCmdLocked(IG_CMD_IOS_NIGHT, nv);
+      }
       else if (what == "timer") {
         int mins = v.toInt();
         pushCmdLocked(IG_CMD_TIMER, mins > 0 ? mins * 60 : 0);

@@ -177,6 +177,28 @@ struct V4Flags {
   float    presManualMm   = 0.0f;    // доп. ручная поправка, мм рт. ст. (-30..+30)
   float    presElevM      = NAN;     // высота рельефа над уровнем моря из Open-Meteo, м
   float    presAutoOffHpa = 0.0f;    // вычисленный сдвиг по эталону интернета, гПа
+
+  // SKYCAST v4.2: iOS StandBy, Ночная шторка, Dynamic Island, Голосовой брифинг, Фейерверк
+  uint8_t  iosStyle        = 0;      // 0=StandBy Стекло, 1=Lock Screen, 2=StandBy Ночь
+  bool     iosNightAuto    = true;   // автопереход в ночной iOS StandBy ночью (касание будит на 30 с)
+  bool     iosNightAmber   = false;  // false=Красный iOS, true=Янтарный
+  bool     dynamicIslandEn = true;   // живая капсула событий (таймер, автобус, стикер, речь)
+
+  bool     voiceMornEn     = true;   // утренний голосовой брифинг через динамик
+  uint8_t  voiceMornH      = 8;
+  uint8_t  voiceMornM      = 0;
+  bool     voiceEveEn      = false;  // вечерний голосовой брифинг через динамик
+  uint8_t  voiceEveH       = 21;
+  uint8_t  voiceEveM       = 0;
+  bool     voiceAfterAlarm = true;   // озвучить сводку после выключения будильника
+
+  bool     fwEn            = true;   // праздничный экран-заставка «Фейерверк»
+  uint16_t fwMask          = 0x01FF; // биты 0..7=праздники, 8=календарь ДР, 9=своя надпись каждый день
+  bool     fwTimeOn        = false;  // ограничить показ по времени суток
+  uint16_t fwFromMin       = 0;      // 00:00
+  uint16_t fwTillMin       = 1439;   // 23:59
+  uint8_t  fwDurSec        = 45;     // длительность авто-запуска салюта (сек)
+  char     fwCaption[48]   = "С Новым годом!";
 };
 
 struct V4PresCal {
@@ -294,3 +316,46 @@ bool  v4PresTakeFetchReq();
 void  v4PresBackgroundFetch();          // вызывать из net_worker под netTlsLock()!
 float v4PresAdjustHpa(float rawHpa);    // применить поправку к сырому давлению датчика (гПа)
 float v4PresExpectedDeltaMm(float rawHpa); // текущая суммарная поправка, мм рт. ст.
+
+// ---------- SKYCAST v4.2: iOS StandBy, Ночная шторка, Голосовой брифинг, Фейерверк ----------
+struct V4HolidayPreset {
+  const char* label;
+  const char* greeting;
+};
+static constexpr int V4_HOLIDAY_PRESET_COUNT = 10;
+static constexpr V4HolidayPreset V4_HOLIDAY_PRESETS[V4_HOLIDAY_PRESET_COUNT] = {
+  {"Новый год (1–3 янв с 00:00, 13–14 янв)", "С Новым годом!"},
+  {"Рождество (6–7 января)",                 "С Рождеством!"},
+  {"23 Февраля",                             "С 23 Февраля!"},
+  {"8 Марта",                                "С 8 Марта!"},
+  {"1 Мая",                                  "С 1 Мая!"},
+  {"День Победы (9 Мая)",                    "С Днём Победы!"},
+  {"День России (12 Июня)",                  "С Днём России!"},
+  {"День народного единства (4 Ноября)",     "С Днём единства!"},
+  {"Свои события / ДР из календаря",         ""},
+  {"Своя надпись (показывать каждый день)",  ""},
+};
+
+uint8_t v4IosGetStyle();
+void    v4IosSetStyle(uint8_t style);
+bool    v4IosIsNightAmber();
+bool    v4DynamicIslandEnabled();
+
+// Умная ночная шторка iOS StandBy Ночь + пробуждение касанием на 30 сек
+void    v4NightWakeTrigger(uint32_t wakeMs = 30000UL);
+bool    v4NightIsAwake();
+bool    v4IsIosNightActive();
+void    v4IosNightSetManual(bool on);
+bool    v4IosNightGetManual();
+
+// Голосовой брифинг (утро / вечер / после будильника / вручную)
+bool    v4TakeVoiceBriefingDue(bool& isEvening);
+bool    v4VoiceAfterAlarmEnabled();
+void    v4SpeakBriefing(const Weather& wx, const tm* t, bool evening,
+                        bool hasOutSensor, float outT, bool hasHome, float homeT, float homeH,
+                        bool forceManual = false);
+
+// Праздничный фейерверк (проверка даты, окна времени и текста поздравления)
+bool    v4HolidayTimeAllowed(const tm& ti);
+String  v4HolidayGreetingForDate(const tm& ti);
+bool    v4HolidayAutoEligible();

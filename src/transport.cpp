@@ -714,3 +714,29 @@ void transportDraw() {
   sfNavToastDrawSprite(spr);
   gfxPushSpriteDiff(spr);
 }
+
+bool transportNextBus(char* outNum, size_t numSz, char* outStop, size_t stopSz, int& outMin) {
+  if (!s_stops || !s_mux) return false;
+  if (xSemaphoreTake(s_mux, pdMS_TO_TICKS(15)) != pdTRUE) return false;
+  int bestMin = 9999;
+  int bi = -1, br = -1;
+  for (int i = 0; i < s_stopCount; i++) {
+    if (!s_stops[i].hasData) continue;
+    for (int r = 0; r < s_stops[i].routeCount; r++) {
+      int m = s_stops[i].routes[r].etaMin;
+      if (m >= 0 && m < bestMin) {
+        bestMin = m;
+        bi = i;
+        br = r;
+      }
+    }
+  }
+  bool ok = (bi >= 0 && br >= 0);
+  if (ok) {
+    if (outNum && numSz) strlcpy(outNum, s_stops[bi].routes[br].num, numSz);
+    if (outStop && stopSz) strlcpy(outStop, s_stops[bi].name, stopSz);
+    outMin = bestMin;
+  }
+  xSemaphoreGive(s_mux);
+  return ok;
+}

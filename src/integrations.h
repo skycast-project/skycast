@@ -139,6 +139,10 @@ void integrationsSetWeatherEx(float feels, int clouds, int windDeg, float tmin, 
 #define IG_CMD_DRAWER   48
 #define IG_CMD_SETTINGS 49
 #define IG_CMD_UITHEME  50
+#define IG_CMD_FIREWORKS 51
+#define IG_CMD_SPEAK     52
+#define IG_CMD_IOS_STYLE 53
+#define IG_CMD_IOS_NIGHT 54
 // arg - значение для IG_CMD_BRIGHT (яркость %), IG_CMD_TIMER (сек), IG_CMD_AWAY (0/1), IG_CMD_CAM_POP (0..2)
 int integrationsTakeCommand(int* arg = nullptr);
 

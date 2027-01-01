@@ -68,3 +68,7 @@ void uiStyleDrawMoon(LGFX_Sprite& spr, const uint16_t* src, int srcW, int srcH,
 
 // Крупная стильная перекидная карточка для 2 цифр ("23", "54") с линией сгиба и петлями
 void uiStyleDrawFlipCard(LGFX_Sprite& spr, int x, int y, int w, int h, const char* twoDigits);
+
+// Живая капсула событий Dynamic Island (таймер, автобус <=5 мин, голосовой брифинг, стикер TG)
+// Возвращает true, если прямо сейчас есть активное событие и капсула отрисована.
+bool uiStyleDrawDynamicIsland(LGFX_Sprite& spr, bool compactHeader = false);

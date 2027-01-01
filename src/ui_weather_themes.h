@@ -30,8 +30,10 @@ void uiWxThemePushPressure(int mmHg);
 // Заполнить историю давления из 16-часового архива Open-Meteo (p[0] — текущий час, p[3] — 3 часа назад)
 void uiWxThemeSeedPressure(const float* newestFirst, int count);
 
-// Отрисовка и анимация активной темы (g_weatherTheme == 1..4). Вызывать в loop() при mode == MODE_MAIN.
+// Отрисовка и анимация активной темы (g_weatherTheme == 1..5). Вызывать в loop() при mode == MODE_MAIN.
 void uiWxThemeTick(const tm* t, const Weather& w, const WxThemeExtra& ex);
+// Отрисовка ночного iOS StandBy (чистый чёрный + красный/янтарный без синего света) поверх любого дневного экрана
+void uiWxThemeRenderIosNight(const tm* t, const Weather& w, const WxThemeExtra& ex);
 void uiWxThemeInvalidate();
-// Обработка интерактивных плиток на Теме 4 («Умный дашборд»). true — касание обработано.
+// Обработка интерактивных плиток на Темах 4 («Умный дашборд») и 5 («iOS StandBy»). true — касание обработано.
 bool uiWxThemeTouch(int x, int y);

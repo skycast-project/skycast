@@ -531,6 +531,9 @@ static String helpText() {
                 "/bus — ближайшие автобусы\n"
                 "/screen [main|home|smart|rooms|hourly|calendar|alarms|media|photo|notes|air|cam|lamp|net|radar|plan|habits|finance|qr|doodle|focus|clock|clock_wx|clock_pro|bus|info]\n"
                 "/say <текст> — показать крупное сообщение на экране станции\n"
+                "/speak — озвучить голосовую сводку через динамик станции\n"
+                "/fireworks — запустить праздничный экран-фейерверк\n"
+                "/ios [0|1|2|night] — включить экран iOS StandBy (Стекло / Lock / Ночь)\n"
                 "/timer <мин> — запустить кухонный таймер (0 — остановить)\n"
                 "/alerts — состояние умных уведомлений\n"
                 "/menu — кнопки управления\n"
@@ -599,6 +602,7 @@ static String menuMarkup() {
                 "[{\"text\":\"🌌 Астро / Kp\",\"callback_data\":\"ast\"},{\"text\":\"🚌 Автобусы\",\"callback_data\":\"bus\"}],"
                 "[{\"text\":\"🏡 Умный дом\",\"callback_data\":\"scr_smart\"},{\"text\":\"🖼 След. экран\",\"callback_data\":\"scr_next\"}],"
                 "[{\"text\":\"🌙 Никого нет\",\"callback_data\":\"away\"},{\"text\":\"☀ Сводка\",\"callback_data\":\"brief\"}],"
+                "[{\"text\":\"🔊 Озвучить\",\"callback_data\":\"spk\"},{\"text\":\"🎆 Салют\",\"callback_data\":\"fw\"}],"
                 "[{\"text\":\"Яркость -10%\",\"callback_data\":\"bl-\"},{\"text\":\"Яркость +10%\",\"callback_data\":\"bl+\"}],"
                 "[{\"text\":\"Сеть и IP\",\"callback_data\":\"ip\"},{\"text\":\"Перезагрузить\",\"callback_data\":\"rb\"}]]}");
 }
@@ -1045,6 +1049,28 @@ static void handleCommand(const String& token, const String& chat, String text, 
       sendNow(token, chat, "Показано на экране станции.");
     }
   }
+  else if (cmd == "/speak" || cmd == "/voice") {
+    integrationsQueueCommand(IG_CMD_SPEAK, 0);
+    sendNow(token, chat, "🔊 Запускаю голосовой брифинг через динамик станции.");
+  }
+  else if (cmd == "/fireworks" || cmd == "/salute") {
+    int sec = arg.toInt();
+    integrationsQueueCommand(IG_CMD_FIREWORKS, (sec >= 5 && sec <= 600) ? sec : 0);
+    sendNow(token, chat, "🎆 Праздничный фейерверк запущен на экране станции!");
+  }
+  else if (cmd == "/ios") {
+    if (arg == "night" || arg == "ночь") {
+      integrationsQueueCommand(IG_CMD_IOS_NIGHT, -1);
+      sendNow(token, chat, "🍎 Переключаю ночной режим iOS StandBy.");
+    } else if (arg == "0" || arg == "1" || arg == "2") {
+      integrationsQueueCommand(IG_CMD_IOS_STYLE, arg.toInt());
+      sendNow(token, chat, "🍎 Включён стиль iOS StandBy #" + arg);
+    } else {
+      integrationsQueueCommand(IG_CMD_WXTHEME, 5);
+      integrationsQueueCommand(IG_CMD_MAIN, 0);
+      sendNow(token, chat, "🍎 Включён главный экран «iOS StandBy»!");
+    }
+  }
   else if (cmd == "/timer") {
     if (!arg.length()) {
       sendNow(token, chat, "Использование: /timer 10 (минуты) или /timer 0 (остановить)");
@@ -1193,6 +1219,9 @@ static void setCommandsNow(const String& token) {
     "{\"command\":\"bus\",\"description\":\"Ближайшие автобусы\"},"
     "{\"command\":\"screen\",\"description\":\"Переключить экран\"},"
     "{\"command\":\"say\",\"description\":\"Сообщение на экран станции\"},"
+    "{\"command\":\"speak\",\"description\":\"Голосовой брифинг через динамик\"},"
+    "{\"command\":\"fireworks\",\"description\":\"Праздничный экран Фейерверк\"},"
+    "{\"command\":\"ios\",\"description\":\"Экран iOS StandBy (0/1/2/night)\"},"
     "{\"command\":\"timer\",\"description\":\"Кухонный таймер (мин)\"},"
     "{\"command\":\"alerts\",\"description\":\"Умные уведомления\"},"
     "{\"command\":\"menu\",\"description\":\"Меню с кнопками\"},"
@@ -1261,6 +1290,12 @@ static void handleCallback(const String& token, const String& chat, const String
     answerCallback(token, cbId, "Сводка дня");
     Weather w; { Lock l(g_wxMux); w = g_wx; }
     sendNow(token, chat, extraBriefingTextRu(w, false), menuMarkup());
+  } else if (data == "spk") {
+    integrationsQueueCommand(IG_CMD_SPEAK, 0);
+    answerCallback(token, cbId, "Озвучиваю сводку...");
+  } else if (data == "fw") {
+    integrationsQueueCommand(IG_CMD_FIREWORKS, 0);
+    answerCallback(token, cbId, "Фейерверк запущен!");
   } else if (data == "away") {
     bool target = !extraIsAway();
     integrationsQueueCommand(IG_CMD_AWAY, target ? 1 : 0);

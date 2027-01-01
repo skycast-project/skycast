@@ -17,5 +17,6 @@ bool transportIsDirect();
 void transportJson(String& out);                // JSON-массив маршрутов
 void transportFillState(JsonDocument& doc);     // заполнить поля "bus" и "bus_stops" для /api/state
 String transportSummaryText();                  // текстовая сводка для Telegram /bus
+bool   transportNextBus(char* outNum, size_t numSz, char* outStop, size_t stopSz, int& outMin);
 void transportSaveStops(const char* s1, const char* s2, const char* s3);
 void transportSetDirect(bool on);               // true - не использовать сервис роутера

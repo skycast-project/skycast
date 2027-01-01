@@ -164,10 +164,10 @@ extern CalEvent g_calEvents[CAL_EVENT_MAX];
 // Плавное изменение яркости при переходе день <-> ночь (хранится отдельным ключом NVS)
 extern bool g_smoothNightBr;
 
-// Тема главного экрана погоды: 0 - Классический, 1 - Живое Небо, 2 - Метео-кабина PRO, 3 - Открытка, 4 - Умный дашборд
-#define WEATHER_THEME_COUNT 5
+// Тема главного экрана погоды: 0 - Классический, 1 - Живое Небо, 2 - Метео-кабина PRO, 3 - Открытка, 4 - Умный дашборд, 5 - iOS StandBy
+#define WEATHER_THEME_COUNT 6
 static const char* const WEATHER_THEME_NAMES[WEATHER_THEME_COUNT] = {
-  "Классический", "Живое Небо", "Метео-кабина PRO", "Открытка", "Умный дашборд"
+  "Классический", "Живое Небо", "Метео-кабина PRO", "Открытка", "Умный дашборд", "iOS StandBy"
 };
 extern uint8_t g_weatherTheme;
 

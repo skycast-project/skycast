@@ -789,6 +789,10 @@ void webUiBegin() {
     else if (c == "uitheme") { cmd = IG_CMD_UITHEME; if (!r->hasParam("v")) v = -1; }
     else if (c == "clklay") cmd = IG_CMD_CLKLAY;
     else if (c == "brightness") cmd = IG_CMD_BRIGHT;
+    else if (c == "fireworks") cmd = IG_CMD_FIREWORKS;
+    else if (c == "speak") cmd = IG_CMD_SPEAK;
+    else if (c == "ios_style") { cmd = IG_CMD_IOS_STYLE; if (!r->hasParam("v")) v = -1; }
+    else if (c == "ios_night") { cmd = IG_CMD_IOS_NIGHT; if (!r->hasParam("v")) v = -1; }
     if (cmd == IG_CMD_NONE) { r->send(400, "application/json", "{\"ok\":false,\"error\":\"unknown command\"}"); return; }
     integrationsQueueCommand(cmd, v);
     r->send(200, "application/json", "{\"ok\":true}");

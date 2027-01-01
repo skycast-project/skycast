@@ -28,4 +28,12 @@ void audioLoop();
 // Есть ли смонтированная SD-карта.
 bool audioSdReady();
 
+// Голосовая озвучка через динамик (Google TTS, работает по Wi-Fi даже без SD-карты!).
+// Поддерживает очередь из нескольких фраз (до 6 фраз по 190 байт в PSRAM).
+void audioSpeakClear();
+bool audioSpeakQueue(const char* textRu);
+void audioSpeakStart(uint8_t volume = 15);
+void audioSpeakText(const char* textRu, uint8_t volume = 15);
+bool audioIsSpeaking();
+
 extern Audio audio;

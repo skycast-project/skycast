@@ -48,6 +48,7 @@
 #include "ui_v3.h"
 #include "ui_v4.h"
 #include "v4_data.h"
+#include "ui_fireworks.h"
 #include "ui_fonts.h"
 #include "ui_style.h"
 #include "ui_weather_themes.h"
@@ -1042,7 +1043,12 @@ void loop() {
         if (act == DRW_OPEN_LAMP) setMode(MODE_LAMP);
         else if (act == DRW_REFRESH_ALL) { netWorkerTriggerWeather(); restoreScreen(); }
         else if (act == DRW_TOGGLE_AWAY) { extraSetAway(!extraIsAway(), true); if (!extraIsAway()) restoreScreen(); }
-        else restoreScreen();
+        else if (act == DRW_SPEAK_BRIEF) {
+          restoreScreen();
+          integrationsQueueCommand(IG_CMD_SPEAK, 0);
+        } else if (act == DRW_FIREWORKS) {
+          integrationsQueueCommand(IG_CMD_FIREWORKS, 0);
+        } else restoreScreen();
       }
       lastTouch = millis();
     }
@@ -1143,6 +1149,36 @@ void loop() {
     }
     delay(2);
     return;
+  }
+
+  // ---------- Праздничный экран-заставка «Фейерверк» (800×480) ----------
+  static bool s_fwWasActive = false;
+  if (uiFireworksActive()) {
+    s_fwWasActive = true;
+    uiFireworksTick();
+    int32_t fx = 0, fy = 0;
+    bool dismissFw = false;
+    if (gfx.getTouch(&fx, &fy) && (uint32_t)(now - lastTouch) > 500UL) {
+      dismissFw = true;
+      lastTouch = now;
+    } else {
+      int rx = 0, ry = 0;
+      if (integrationsTakeTouch(rx, ry)) dismissFw = true;
+    }
+    if (dismissFw) uiFireworksClose();
+    if (!uiFireworksActive()) {
+      s_fwWasActive = false;
+      brightnessAuto(false);
+      restoreScreen();
+      lastTouch = millis();
+    }
+    delay(2);
+    return;
+  } else if (s_fwWasActive) {
+    s_fwWasActive = false;
+    brightnessAuto(false);
+    restoreScreen();
+    lastTouch = millis();
   }
 
   // ---------- команды из Home Assistant / Web / Telegram ----------
@@ -1284,6 +1320,36 @@ void loop() {
       else g_clockLayout = (uint8_t)arg;
       settingsRequestSave();
       if (mode == MODE_CLOCK) restoreScreen();
+    } else if (cmd == IG_CMD_FIREWORKS) {
+      if (extraIsAway()) extraSetAway(false, false);
+      if (morningShown) { morningShown = false; uiV3CloseAll(); }
+      if (uiDrawerIsOpen()) uiDrawerClose();
+      closeCurrentSpriteMode();
+      V4Flags fl; v4FlagsGet(fl);
+      uint32_t durMs = (arg >= 5 && arg <= 600) ? ((uint32_t)arg * 1000UL) : ((uint32_t)fl.fwDurSec * 1000UL);
+      brightnessSetPercent(g_set.brDay);
+      uiFireworksOpen(durMs);
+      lastTouch = now;
+    } else if (cmd == IG_CMD_SPEAK) {
+      tm st{}; bool hasT = localTimeNow(&st);
+      WxThemeExtra sex; buildMainSensors(sex);
+      bool isEv = (arg == 1) || (arg == 0 && hasT && st.tm_hour >= 18);
+      v4SpeakBriefing(wx, hasT ? &st : nullptr, isEv,
+                      sex.outTFromSensor, sex.outT,
+                      sex.homeHas, sex.homeT, sex.homeH, true);
+    } else if (cmd == IG_CMD_IOS_STYLE) {
+      uint8_t st = (arg < 0 || arg > 2) ? (uint8_t)((v4IosGetStyle() + 1) % 3) : (uint8_t)arg;
+      v4IosSetStyle(st);
+      if (g_weatherTheme != 5) { g_weatherTheme = 5; settingsRequestSave(); }
+      if (mode != MODE_MAIN) setMode(MODE_MAIN);
+      else uiWxThemeInvalidate();
+    } else if (cmd == IG_CMD_IOS_NIGHT) {
+      bool target = (arg < 0) ? !v4IsIosNightActive() : (arg != 0);
+      v4IosNightSetManual(target);
+      if (target) brightnessSetPercent(g_set.brNight);
+      else        brightnessAuto(false);
+      uiWxThemeInvalidate();
+      restoreScreen();
     } else if (cmd == IG_CMD_REBOOT) {
       setFooter("Перезагрузка по команде...", false);
       delay(700);
@@ -1387,6 +1453,27 @@ void loop() {
     if (extraTakeScheduledBriefing(isEvBrief)) {
       telegramSend(extraBriefingTextRu(wx, isEvBrief));
     }
+    bool isEvVoice = false;
+    if (v4TakeVoiceBriefingDue(isEvVoice)) {
+      WxThemeExtra vex; buildMainSensors(vex);
+      v4SpeakBriefing(wx, haveT ? &t : nullptr, isEvVoice,
+                      vex.outTFromSensor, vex.outT,
+                      vex.homeHas, vex.homeT, vex.homeH, false);
+    }
+    // Автозапуск праздничного фейерверка ровно в 00:00 (или в начале окна времени праздника)
+    {
+      static int8_t prevFwEligible = -1;
+      int8_t curFwEl = (haveT && v4HolidayAutoEligible()) ? 1 : 0;
+      if (prevFwEligible == 0 && curFwEl == 1 && !alarmIsActive() && !alertShown && !uiFireworksActive()) {
+        V4Flags fl; v4FlagsGet(fl);
+        if (extraIsAway()) extraSetAway(false, false);
+        closeCurrentSpriteMode();
+        brightnessSetPercent(g_set.brDay);
+        uiFireworksOpen((uint32_t)fl.fwDurSec * 1000UL);
+        lastTouch = now;
+      }
+      prevFwEligible = curFwEl;
+    }
     timerTick();
 
     // Значок активного таймера или отложенного будильника в подвале главного экрана
@@ -1427,6 +1514,13 @@ void loop() {
         morningAutoCloseAt = now + 90000UL;
       } else {
         restoreScreen();
+      }
+      if (!alarmIsSnoozed(snTmp) && v4VoiceAfterAlarmEnabled()) {
+        tm st{}; bool hasT = localTimeNow(&st);
+        WxThemeExtra vex; buildMainSensors(vex);
+        v4SpeakBriefing(wx, hasT ? &st : nullptr, false,
+                        vex.outTFromSensor, vex.outT,
+                        vex.homeHas, vex.homeT, vex.homeH, false);
       }
       lastTouch = millis();
     }
@@ -1532,11 +1626,43 @@ void loop() {
   }
   if (wx.updated == 0) weatherExpire = now;
 
+  // ---------- Умная ночная шторка iOS StandBy Ночь + авто-затухание после 30 с пробуждения ----------
+  static bool s_iosNightShown = false;
+  static bool s_iosWasAwake   = false;
+  {
+    bool curAwake = v4NightIsAwake();
+    if (s_iosWasAwake && !curAwake) {
+      brightnessAuto(true); // плавно возвращаем ночную яркость через 30 с после касания
+    }
+    s_iosWasAwake = curAwake;
+  }
+  const bool wantIosNight = v4IsIosNightActive() && !extraIsAway() && mode != MODE_LAMP;
+  if (wantIosNight != s_iosNightShown) {
+    s_iosNightShown = wantIosNight;
+    if (wantIosNight) {
+      closeCurrentSpriteMode();
+      brightnessAuto(true);
+      uiWxThemeInvalidate();
+    } else {
+      restoreScreen();
+    }
+  }
+
   // ---------- отрисовка активного экрана ----------
   // Пока палец скользит по экрану (до срабатывания жеста), не тормозим опрос GT911 тяжёлой анимацией
   const bool trackingGesture = (g_tg.active && !g_tg.consumed);
   if (!trackingGesture) {
-    if (mode == MODE_HOME) {
+    if (s_iosNightShown) {
+      tm t;
+      bool haveT = localTimeNow(&t);
+      static WxThemeExtra nightEx;
+      static uint32_t lastNightExMs = 0;
+      if (lastNightExMs == 0 || (uint32_t)(now - lastNightExMs) >= 1000UL) {
+        lastNightExMs = now;
+        buildMainSensors(nightEx);
+      }
+      uiWxThemeRenderIosNight(haveT ? &t : nullptr, wx, nightEx);
+    } else if (mode == MODE_HOME) {
       uiHomeTick(nullptr);
     } else if (mode == MODE_SMART) {
       uiSmartTick();
@@ -1731,10 +1857,18 @@ void loop() {
       g_lastUserTouchMs = now;
       if (extraIsAway()) {
         extraSetAway(false, true);
-      } else if (mode == MODE_DOODLE && ry >= 70) {
-        uiDoodleDrag(rx, ry, true);
+      } else if (s_iosNightShown) {
+        v4NightWakeTrigger(30000UL);
+        brightnessSetPercent(min((int)g_set.brDay, 65));
+        s_iosNightShown = false;
+        restoreScreen();
       } else {
-        handleTap(rx, ry);
+        if (v4NightIsAwake()) v4NightWakeTrigger(30000UL);
+        if (mode == MODE_DOODLE && ry >= 70) {
+          uiDoodleDrag(rx, ry, true);
+        } else {
+          handleTap(rx, ry);
+        }
       }
       lastTouch = now;
     }
@@ -1746,9 +1880,18 @@ void loop() {
   if (gfx.getTouch(&tx, &ty)) {
     if (tx >= 0 && tx < 800 && ty >= 0 && ty < 480) {
       g_lastUserTouchMs = tNow;
-      // Пробуждение из режима «Никого нет дома» первым касанием без ложного нажатия
+      // Пробуждение из режима «Никого нет дома» или «Ночная шторка iOS» первым касанием без ложного нажатия
       if (extraIsAway()) {
         extraSetAway(false, true);
+        g_tg.active = true;
+        g_tg.consumed = true;
+        g_tg.lastSeenMs = tNow;
+        lastTouch = tNow;
+      } else if (s_iosNightShown) {
+        v4NightWakeTrigger(30000UL);
+        brightnessSetPercent(min((int)g_set.brDay, 65));
+        s_iosNightShown = false;
+        restoreScreen();
         g_tg.active = true;
         g_tg.consumed = true;
         g_tg.lastSeenMs = tNow;
@@ -1789,6 +1932,7 @@ void loop() {
         g_tg.lastSeenMs = tNow;
         uiDoodleDrag(tx, ty, first);
       } else if (!g_tg.active) {
+        if (v4NightIsAwake()) v4NightWakeTrigger(30000UL);
         g_tg.active      = true;
         g_tg.consumed    = false;
         g_tg.brightDrag  = false;

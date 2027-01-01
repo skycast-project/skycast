@@ -50,18 +50,65 @@ static PsramHtml buildV4SettingsPage(const String& notice) {
   V4Sticker sk; v4StickerGet(sk);
 
   PsramHtml h;
-  h.reserve(24576);
+  h.reserve(32768);
   h += "<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-       "<title>SKYCAST v4 — Новые модули</title><link rel='stylesheet' href='/style.css'>"
+       "<title>SKYCAST v4.2 — Новые модули</title><link rel='stylesheet' href='/style.css'>"
        "<style>.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}"
        "@media(max-width:480px){.row2,.row3{grid-template-columns:1fr}}.sm-in{padding:7px 9px!important;font-size:13px!important}"
        ".ok{background:#1d4d2b;border-radius:10px;padding:10px;margin:10px 0}</style></head><body><main class='wrap'>";
   h += buildNav("v4");
-  h += "<h1>✨ Модули SKYCAST v4.0</h1>";
+  h += "<h1>✨ Модули SKYCAST v4.2</h1>";
   if (notice.length()) h += "<div class='ok'>" + escH(notice) + "</div>";
 
-  // 1) Быстрые режимы: DND, Защита от детей, Красный ночной фильтр, Авто-бэкап, Умные алерты
+  // 0A) iOS StandBy, Ночная шторка и Dynamic Island
   h += "<form method='POST' action='/settings/v4'>";
+  h += "<div class='card'><div class='card-h'><span class='card-t'>🍎 iOS StandBy, Ночная шторка и Dynamic Island</span>"
+       "<button type='button' class='hist-tab' onclick=\"fetch('/api/cmd?c=wxtheme&v=5').then(()=>fetch('/api/cmd?c=main'))\">▶ Включить iOS</button></div>";
+  h += "<div class='field'><label class='lbl'>Подстиль темы iOS StandBy (также переключается тапом по часам)</label><select name='iosSt'>"
+       "<option value='0'" + String(fl.iosStyle == 0 ? " selected" : "") + ">1 · iOS StandBy · Стекло</option>"
+       "<option value='1'" + String(fl.iosStyle == 1 ? " selected" : "") + ">2 · iOS Lock Screen (4 виджета)</option>"
+       "<option value='2'" + String(fl.iosStyle == 2 ? " selected" : "") + ">3 · iOS StandBy · Ночь (OLED)</option>"
+       "</select></div>";
+  h += "<label class='chk'><span>🌙 Автопереход в iOS StandBy Ночь (касание будит на 30 с)</span><input type='checkbox' name='iosNA'" + String(fl.iosNightAuto ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "<label class='chk'><span>🟠 Янтарный цвет ночи (вместо красного iOS)</span><input type='checkbox' name='iosAm'" + String(fl.iosNightAmber ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "<label class='chk'><span>🏝 Dynamic Island (живая капсула: таймер, автобус ≤5м, стикер, речь)</span><input type='checkbox' name='dynI'" + String(fl.dynamicIslandEn ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "<div class='act-row'><button type='button' class='chip-btn' onclick=\"fetch('/api/cmd?c=ios_night&v=-1')\">🌙 Тест Ночь iOS</button>"
+       "<button type='button' class='chip-btn' onclick=\"fetch('/api/cmd?c=ios_style&v=-1')\">🔄 Сменить стиль iOS</button></div></div>";
+
+  // 0B) Голосовой брифинг через динамик
+  char vmT[8], veT[8];
+  snprintf(vmT, sizeof(vmT), "%02u:%02u", fl.voiceMornH, fl.voiceMornM);
+  snprintf(veT, sizeof(veT), "%02u:%02u", fl.voiceEveH, fl.voiceEveM);
+  h += "<div class='card'><div class='card-h'><span class='card-t'>🔊 Голосовой брифинг через динамик (Wi-Fi TTS)</span>"
+       "<button type='button' class='hist-tab' onclick=\"fetch('/api/cmd?c=speak')\">🔊 Озвучить сейчас</button></div>";
+  h += "<p class='hint'>Работает по Wi-Fi даже без SD-карты. В тихие часы (DND) расписание молчит, ручной запуск работает всегда.</p>";
+  h += "<label class='chk'><span>☀ Утренний брифинг (погода, улица, дом, совет, автобус)</span><input type='checkbox' name='vmE'" + String(fl.voiceMornEn ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "<label class='chk'><span>🌙 Вечерний брифинг (прогноз на завтра)</span><input type='checkbox' name='veE'" + String(fl.voiceEveEn ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "<div class='row2'><div class='field'><label class='lbl'>Время утреннего брифинга</label><input type='time' name='vmT' value='" + String(vmT) + "'></div>"
+       "<div class='field'><label class='lbl'>Время вечернего брифинга</label><input type='time' name='veT' value='" + String(veT) + "'></div></div>";
+  h += "<label class='chk'><span>⏰ Озвучивать сводку после выключения будильника</span><input type='checkbox' name='vAlm'" + String(fl.voiceAfterAlarm ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "</div>";
+
+  // 0C) Праздничный экран-заставка «Фейерверк»
+  char fwF[8], fwT[8];
+  snprintf(fwF, sizeof(fwF), "%02u:%02u", fl.fwFromMin / 60, fl.fwFromMin % 60);
+  snprintf(fwT, sizeof(fwT), "%02u:%02u", fl.fwTillMin / 60, fl.fwTillMin % 60);
+  h += "<div class='card'><div class='card-h'><span class='card-t'>🎆 Праздничный экран «Фейерверк» (чёрный фон)</span>"
+       "<button type='button' class='hist-tab' onclick=\"fetch('/api/cmd?c=fireworks')\">🎆 Запустить сейчас</button></div>";
+  h += "<label class='chk'><span>Включить автозапуск фейерверка по праздникам (в 00:00)</span><input type='checkbox' name='fwE'" + String(fl.fwEn ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "<div class='row2'><div class='field'><label class='lbl'>Длительность показа (сек)</label><input type='number' min='10' max='240' name='fwDur' value='" + String(fl.fwDurSec) + "'></div>"
+       "<div class='field'><label class='lbl'>Своя надпись (2-я строка)</label><input type='text' name='fwCap' maxlength='47' value='" + escH(fl.fwCaption) + "' placeholder='С Новым годом!'></div></div>";
+  h += "<label class='chk'><span>🕒 Ограничить показ окном времени суток</span><input type='checkbox' name='fwTE'" + String(fl.fwTimeOn ? " checked" : "") + "><span class='sw'></span></label>";
+  h += "<div class='row2'><div class='field'><label class='lbl'>Показывать с</label><input type='time' name='fwFr' value='" + String(fwF) + "'></div>"
+       "<div class='field'><label class='lbl'>до</label><input type='time' name='fwTl' value='" + String(fwT) + "'></div></div>";
+  h += "<div class='line-block'><div class='line-title'>Какие праздники включают салют:</div>";
+  for (int i = 0; i < V4_HOLIDAY_PRESET_COUNT; i++) {
+    bool on = (fl.fwMask & (1U << i)) != 0;
+    h += "<label class='chk'><span>" + String(V4_HOLIDAY_PRESETS[i].label) + "</span><input type='checkbox' name='fwh" + String(i) + "'" + String(on ? " checked" : "") + "><span class='sw'></span></label>";
+  }
+  h += "</div></div>";
+
+  // 1) Быстрые режимы: DND, Защита от детей, Красный ночной фильтр, Авто-бэкап, Умные алерты
   h += "<div class='card'><div class='card-h'><span class='card-t'>🌙 Режимы, DND, Замок и Красный фильтр</span></div>";
   h += "<label class='chk'><span>🔕 Не беспокоить (ручной)</span><input type='checkbox' name='dndM'" + String(fl.dndManual ? " checked" : "") + "><span class='sw'></span></label>";
   h += "<label class='chk'><span>🔕 Тихие часы по расписанию</span><input type='checkbox' name='dndS'" + String(fl.dndSchedEn ? " checked" : "") + "><span class='sw'></span></label>";
@@ -354,6 +401,32 @@ void v4RegisterWeb(AsyncWebServer& srv) {
     strlcpy(fl.alertWinTopic, awt.c_str(), sizeof(fl.alertWinTopic));
     if (has("awC")) { String v = P("awC"); v.replace(",", "."); fl.alertWinColdC = v.toFloat(); }
     if (has("awM")) fl.alertWinMin = (uint8_t)constrain(P("awM").toInt(), 1, 120);
+
+    // v4.2: iOS StandBy, Ночная шторка, Dynamic Island, Голосовой брифинг, Фейерверк
+    if (has("iosSt")) fl.iosStyle = (uint8_t)constrain(P("iosSt").toInt(), 0, 2);
+    fl.iosNightAuto    = has("iosNA");
+    fl.iosNightAmber   = has("iosAm");
+    fl.dynamicIslandEn = has("dynI");
+    fl.voiceMornEn     = has("vmE");
+    fl.voiceEveEn      = has("veE");
+    fl.voiceAfterAlarm = has("vAlm");
+    uint16_t vmMin = 0, veMin = 0;
+    if (parseHM4(P("vmT"), vmMin)) { fl.voiceMornH = vmMin / 60; fl.voiceMornM = vmMin % 60; }
+    if (parseHM4(P("veT"), veMin)) { fl.voiceEveH  = veMin / 60; fl.voiceEveM  = veMin % 60; }
+    fl.fwEn     = has("fwE");
+    fl.fwTimeOn = has("fwTE");
+    parseHM4(P("fwFr"), fl.fwFromMin);
+    parseHM4(P("fwTl"), fl.fwTillMin);
+    if (has("fwDur")) fl.fwDurSec = (uint8_t)constrain(P("fwDur").toInt(), 10, 240);
+    if (has("fwCap")) {
+      String fc = P("fwCap"); fc.trim();
+      if (fc.length()) strlcpy(fl.fwCaption, fc.c_str(), sizeof(fl.fwCaption));
+    }
+    uint16_t fwm = 0;
+    for (int i = 0; i < V4_HOLIDAY_PRESET_COUNT; i++) {
+      if (has((String("fwh") + i).c_str())) fwm |= (1U << i);
+    }
+    fl.fwMask = fwm;
     v4FlagsSet(fl);
 
     // Стикер

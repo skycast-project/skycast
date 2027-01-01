@@ -51,7 +51,9 @@ enum DrawerAction : uint8_t {
   DRW_OPEN_LAMP,
   DRW_REFRESH_ALL,
   DRW_TOGGLE_RED,
-  DRW_TOGGLE_AWAY
+  DRW_TOGGLE_AWAY,
+  DRW_SPEAK_BRIEF,
+  DRW_FIREWORKS
 };
 void         uiDrawerOpen();
 void         uiDrawerClose();

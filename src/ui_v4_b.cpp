@@ -460,14 +460,15 @@ static void drawDrawer() {
   tile(24 + 2 * (w4 + g4), 112, w4, 60, "Красный ночь",  v4IsRedNightActive(), C_ERR);
   tile(24 + 3 * (w4 + g4), 112, w4, 60, "Замок (Дети)",  v4IsChildLocked(),    C_GOLD);
 
-  // Ряд 2 (y=182..242): 5 быстрых кнопок (Таймер 5м | 10м | 15м | Я ушёл | Обновить)
+  // Ряд 2 (y=182..242): 6 быстрых кнопок (Тайм 5м | 10м | Голос | Салют | Я ушёл | Обнов.)
   uint32_t rem = 0, tot = 0; bool tmRun = timerIsRunning(rem, tot);
-  const int w5 = 142, g5 = 10;
-  tile(24 + 0 * (w5 + g5), 182, w5, 60, tmRun ? "Стоп тайм." : "Таймер 5м", tmRun, C_CYAN);
-  tile(24 + 1 * (w5 + g5), 182, w5, 60, "Таймер 10м", false, C_CYAN);
-  tile(24 + 2 * (w5 + g5), 182, w5, 60, "Таймер 15м", false, C_CYAN);
-  tile(24 + 3 * (w5 + g5), 182, w5, 60, "Я ушёл",     extraIsAway(), C_GOLD);
-  tile(24 + 4 * (w5 + g5), 182, w5, 60, "Обновить",   false, C_OK);
+  const int w6 = 118, g6 = 8;
+  tile(24 + 0 * (w6 + g6), 182, w6, 60, tmRun ? "Стоп" : "Тайм 5м", tmRun, C_CYAN);
+  tile(24 + 1 * (w6 + g6), 182, w6, 60, "Тайм 10м", false, C_CYAN);
+  tile(24 + 2 * (w6 + g6), 182, w6, 60, "Голос",    audioIsSpeaking(), C_OK);
+  tile(24 + 3 * (w6 + g6), 182, w6, 60, "Салют",    false, C_GOLD);
+  tile(24 + 4 * (w6 + g6), 182, w6, 60, "Я ушёл",   extraIsAway(), C_GOLD);
+  tile(24 + 5 * (w6 + g6), 182, w6, 60, "Обнов.",   false, C_OK);
 
   // Ряд 3 (y=252..314): 2 главные кнопки Умного дома (HA)
   for (int i = 0; i < 2; i++) {
@@ -536,9 +537,9 @@ DrawerAction uiDrawerTouch(int x, int y) {
     if (idx == 2) { v4SetRedManual(!v4IsRedNightActive()); return DRW_TOGGLE_RED; }
     if (idx == 3) { v4SetChildLock(!v4IsChildLocked()); return DRW_CLOSE; }
   }
-  // Ряд 2 (y=180..246): 5 действий
+  // Ряд 2 (y=180..246): 6 действий
   if (y >= 180 && y <= 246 && x >= 24 && x <= 776) {
-    int idx = (x - 24) / 152;
+    int idx = (x - 24) / 126;
     if (idx == 0) {
       uint32_t rem = 0, tot = 0;
       if (timerIsRunning(rem, tot)) timerStop();
@@ -546,9 +547,10 @@ DrawerAction uiDrawerTouch(int x, int y) {
       return DRW_CLOSE;
     }
     if (idx == 1) { timerStart(10 * 60, "Таймер 10 мин"); return DRW_CLOSE; }
-    if (idx == 2) { timerStart(15 * 60, "Таймер 15 мин"); return DRW_CLOSE; }
-    if (idx == 3) return DRW_TOGGLE_AWAY;
-    if (idx == 4) return DRW_REFRESH_ALL;
+    if (idx == 2) return DRW_SPEAK_BRIEF;
+    if (idx == 3) return DRW_FIREWORKS;
+    if (idx == 4) return DRW_TOGGLE_AWAY;
+    if (idx == 5) return DRW_REFRESH_ALL;
   }
   // Ряд 3 (y=250..320): 2 кнопки Умного дома
   if (y >= 250 && y <= 320) {

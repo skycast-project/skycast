@@ -3,11 +3,15 @@
 #include "settings.h"
 #include "ui_clock.h"
 #include "ui_fonts.h"
+#include "ui_style.h"
 #include "smart_home.h"
 #include "wsensors.h"
 #include "extra_data.h"
 #include "v4_data.h"
 #include "audio_engine.h"
+#include "transport.h"
+#include "alarm.h"
+#include "integrations.h"
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <math.h>
@@ -31,6 +35,7 @@ static bool        sprReady = false;
 static float       animT = 0.0f;
 static bool        forceRedraw = true;
 static uint32_t    lastRenderSig = 0;
+static bool        s_iosHourly = false;
 
 static uint32_t fnvMix(uint32_t h, uint32_t v) {
   h ^= v;
@@ -64,6 +69,14 @@ static uint32_t calcThemeSig(const tm* t, const Weather& w, const WxThemeExtra& 
   h = fnvMix(h, v4Version());
   h = fnvMix(h, g_nightRedActive ? 1U : 0U);
   h = fnvMix(h, sfNavToastActive() ? 1U : 0U);
+  h = fnvMix(h, (uint32_t)v4IosGetStyle());
+  h = fnvMix(h, v4IosIsNightAmber() ? 1U : 0U);
+  h = fnvMix(h, v4IsIosNightActive() ? 1U : 0U);
+  h = fnvMix(h, s_iosHourly ? 1U : 0U);
+  h = fnvMix(h, audioIsSpeaking() ? 1U : 0U);
+  uint32_t tRem = 0, tTot = 0;
+  if (timerIsRunning(tRem, tTot)) h = fnvMix(h, tRem);
+  else if (timerIsRinging())      h = fnvMix(h, 0xFACE1234UL);
   return h;
 }
 
@@ -1351,13 +1364,634 @@ static void renderTheme4(const tm* t, const Weather& w, const WxThemeExtra& ex) 
   }
 }
 
+// ============================================================================
+// ТЕМА 5: «iOS StandBy» (3 подстиля: Стекло / Lock Screen / OLED Ночь + Dynamic Island)
+// ============================================================================
+static void drawIosClockBox(int x, int y, int w, int h, const tm* t, uint16_t col,
+                            bool nightMode, uint16_t nightDimCol) {
+  if (!t) {
+    sfDraw(spr, SF68, "--:--", x + w / 2, y + h / 2, col, SF_MC);
+    return;
+  }
+  char hh[4], mm[4];
+  snprintf(hh, sizeof(hh), "%02d", t->tm_hour);
+  snprintf(mm, sizeof(mm), "%02d", t->tm_min);
+
+  if (g_clockFont == 6) {
+    // Перекидные карточки в стиле iOS StandBy
+    int cw = min(158, (w - 34) / 2);
+    int ch = min(132, h - 8);
+    int cy = y + (h - ch) / 2;
+    int xL = x + w / 2 - cw - 12;
+    int xR = x + w / 2 + 12;
+    if (nightMode) {
+      const uint16_t cFill = RGB16(18, 4, 4);
+      const uint16_t cBrd  = nightDimCol;
+      int xs[2] = {xL, xR};
+      const char* digs[2] = {hh, mm};
+      for (int i = 0; i < 2; i++) {
+        spr.fillRoundRect(xs[i], cy, cw, ch, 16, cFill);
+        spr.drawRoundRect(xs[i], cy, cw, ch, 16, cBrd);
+        SfFontId fid = (ch >= 110 && sfTextWidth(SF96, digs[i]) <= cw - 10) ? SF96 : SF68;
+        sfDraw(spr, fid, digs[i], xs[i] + cw / 2, cy + ch / 2, col, SF_MC);
+        spr.fillRect(xs[i] + 2, cy + ch / 2 - 1, cw - 4, 3, TFT_BLACK);
+      }
+    } else {
+      uiStyleDrawFlipCard(spr, xL, cy, cw, ch, hh);
+      uiStyleDrawFlipCard(spr, xR, cy, cw, ch, mm);
+    }
+    bool colonOn = ((millis() / 500UL) & 1UL) == 0;
+    uint16_t cc = colonOn ? col : (nightMode ? RGB16(64, 14, 14) : RGB16(120, 140, 168));
+    spr.fillCircle(x + w / 2, cy + ch * 36 / 100, 5, cc);
+    spr.fillCircle(x + w / 2, cy + ch * 64 / 100, 5, cc);
+    return;
+  }
+
+  // Пользовательские шрифты часов (0..5) или крупный iOS-стиль
+  int clkH = min(h - 14, nightMode ? 148 : 114);
+  int cw = uiClockMeasureTime(clkH, t->tm_hour, t->tm_min);
+  if (cw > w - 16) {
+    clkH = clkH * (w - 16) / cw;
+    if (clkH < 44) clkH = 44;
+    cw = uiClockMeasureTime(clkH, t->tm_hour, t->tm_min);
+  }
+  uint16_t offCol = nightMode ? RGB16(26, 6, 6) : RGB16(28, 42, 66);
+  uiClockDrawTimeTo(spr, x + (w - cw) / 2, y + (h - clkH) / 2, clkH,
+                    t->tm_hour, t->tm_min, col, (g_clockFont <= 4), offCol);
+}
+
+static void drawIosTopIsland(const Weather& w, const WxThemeExtra& ex, bool nightMode,
+                             uint16_t nightCol, uint16_t nightDim) {
+  // Если есть живое событие Dynamic Island (таймер, автобус <=5 мин, речь, стикер) — показываем раскрытую капсулу!
+  if (!nightMode && uiStyleDrawDynamicIsland(spr, false)) return;
+
+  // В режиме покоя (или ночью): аккуратная капсула «● Город · ДАТЧИК/ИНТЕРНЕТ · IP»
+  const int wPill = 430;
+  const int hPill = 28;
+  const int xPill = 400 - wPill / 2;
+  const int yPill = 10;
+
+  if (nightMode) {
+    spr.fillRoundRect(xPill, yPill, wPill, hPill, 14, RGB16(18, 4, 4));
+    spr.drawRoundRect(xPill, yPill, wPill, hPill, 14, nightDim);
+  } else {
+    sfFillGlassRoundRect(spr, xPill, yPill, wPill, hPill, 14, RGB16(6, 10, 18), 205, TFT_WHITE, 52);
+  }
+
+  const int cy = yPill + hPill / 2;
+  uint16_t dotCol = nightMode ? nightCol : (ex.outTFromSensor ? RGB16(52, 211, 153) : RGB16(56, 189, 248));
+  spr.fillCircle(xPill + 16, cy, 4, dotCol);
+
+  char cityBuf[36];
+  displayCityName(cityBuf, sizeof(cityBuf), false);
+  sfDrawFit(spr, cityBuf, xPill + 26, cy, 118, nightMode ? nightCol : RGB16(241, 245, 249),
+            SF_ML, SF12, SF12, SF12);
+
+  const char* srcTxt = ex.outTFromSensor ? "ДАТЧИК Wi-Fi" : "ИНТЕРНЕТ";
+  if (ex.outSourceLabel && ex.outSourceLabel[0]) srcTxt = ex.outSourceLabel;
+  sfDrawFit(spr, srcTxt, 408, cy, 130, nightMode ? nightDim : dotCol, SF_MC, SF12, SF12, SF12);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    char ipb[28];
+    snprintf(ipb, sizeof(ipb), "%s", WiFi.localIP().toString().c_str());
+    sfDraw(spr, SF12, ipb, xPill + wPill - 14, cy, nightMode ? nightDim : RGB16(186, 204, 226), SF_MR);
+  }
+}
+
+static void drawIosBaroWind(int x, int y, int w, int h, const Weather& wData,
+                            bool haveOutP, int outP, int pDelta, bool pFromSensor) {
+  sfFillGlassRoundRect(spr, x, y, w, h, 20, RGB16(10, 18, 34), 140,
+                       pFromSensor ? RGB16(52, 211, 153) : TFT_WHITE, pFromSensor ? 140 : 48);
+  sfDraw(spr, SF12, "ДАВЛ. И ВЕТЕР", x + 12, y + 10, RGB16(178, 198, 222), SF_TL);
+  if (pFromSensor) drawSensorDot(x + w - 14, y + 15);
+
+  char pb[28];
+  if (haveOutP) {
+    snprintf(pb, sizeof(pb), "%d", outP);
+    int nw = sfDraw(spr, SF20, pb, x + 12, y + 32, TFT_WHITE, SF_TL);
+    const char* tr = (pDelta > 0) ? "↗" : (pDelta < 0 ? "↘" : "→");
+    snprintf(pb, sizeof(pb), " мм %s", tr);
+    uint16_t tc = (pDelta > 0) ? RGB16(52, 211, 153) : (pDelta < 0 ? RGB16(248, 113, 113) : RGB16(186, 204, 224));
+    sfDraw(spr, SF12, pb, x + 12 + nw, y + 38, tc, SF_TL);
+  } else {
+    sfDraw(spr, SF20, "-- мм", x + 12, y + 32, RGB16(148, 163, 184), SF_TL);
+  }
+
+  // Мини-дуга барометра справа
+  int gx = x + w - 26, gy = y + 44, gr = 15;
+  spr.drawArc(gx, gy, gr, gr - 3, 135, 405, RGB16(48, 66, 94));
+  if (haveOutP) {
+    float pf = constrain(((float)outP - 730.0f) / 50.0f, 0.0f, 1.0f);
+    int endDeg = 135 + (int)lroundf(pf * 270.0f);
+    if (endDeg > 138) spr.drawArc(gx, gy, gr, gr - 3, 135, endDeg, RGB16(56, 189, 248));
+  }
+
+  if (wData.hasCur) {
+    snprintf(pb, sizeof(pb), "%.1f м/с · %s", (double)wData.cur.wind,
+             WIND_DIR[((wData.cur.windDeg + 22) / 45) % 8]);
+    sfDraw(spr, SF12, pb, x + 12, y + h - 18, RGB16(125, 211, 252), SF_TL);
+  }
+}
+
+static void drawIosBottomDock(int x, int y, int w, int h, const Weather& wData, float curTemp, bool haveCur) {
+  sfFillGlassRoundRect(spr, x, y, w, h, 22, RGB16(10, 18, 34), 148, TFT_WHITE, 46);
+  sfDraw(spr, SF12, s_iosHourly ? "ПОЧАСОВОЙ ПРОГНОЗ" : "ПРОГНОЗ НА 5 ДНЕЙ · APPLE WEATHER",
+         x + 16, y + 10, RGB16(188, 206, 228), SF_TL);
+  sfDraw(spr, SF12, s_iosHourly ? "Тап -> 5 дней" : "Тап -> По часам",
+         x + w - 16, y + 10, RGB16(125, 211, 252), SF_TR);
+  sfFillGlassRoundRect(spr, x + 14, y + 27, w - 28, 1, 0, TFT_WHITE, 36, 0, 0);
+
+  if (!s_iosHourly) {
+    if (wData.dayCount <= 0) {
+      sfDraw(spr, SF15, "Ожидание прогноза погоды...", x + w / 2, y + h / 2 + 12, RGB16(148, 163, 184), SF_MC);
+      return;
+    }
+    float allLo = 999.0f, allHi = -999.0f;
+    int n = min((int)wData.dayCount, 5);
+    for (int i = 0; i < n; i++) {
+      if (wData.days[i].tmin < allLo) allLo = wData.days[i].tmin;
+      if (wData.days[i].tmax > allHi) allHi = wData.days[i].tmax;
+    }
+    float span = (allHi - allLo) < 1.0f ? 1.0f : (allHi - allLo);
+    const int colW = (w - 28) / 5;
+
+    for (int i = 0; i < n; i++) {
+      const DayWx& d = wData.days[i];
+      int x0 = x + 14 + i * colW;
+      int cx = x0 + colW / 2;
+      if (i == 0) {
+        sfFillGlassRoundRect(spr, x0 + 2, y + 32, colW - 4, h - 38, 14, TFT_WHITE, 22, 0, 0);
+      }
+      char dl[20]; dayLabel(d.ts, dl, sizeof(dl));
+      sfDrawFit(spr, dl, cx, y + 37, colW - 8, i == 0 ? TFT_WHITE : RGB16(218, 228, 240),
+                SF_TC, SF15, SF12, SF12);
+
+      bool showPop = (d.pop >= 15);
+      drawVecIcon(d.icon, cx - (showPop ? 14 : 0), y + 73, 30);
+      if (showPop) {
+        char pb[8]; snprintf(pb, sizeof(pb), "%d%%", d.pop);
+        sfDraw(spr, SF12, pb, cx + 6, y + 73, RGB16(90, 200, 250), SF_ML);
+      }
+
+      // Apple Weather шкала min [====] max + белая точка текущей T на Сегодня
+      int barW = 54;
+      int bx = cx - barW / 2;
+      int by = y + h - 22;
+      char loB[10], hiB[10];
+      fmtTemp0(d.tmin, loB, sizeof(loB), true);
+      fmtTemp0(d.tmax, hiB, sizeof(hiB), true);
+      sfDraw(spr, SF12, loB, bx - 5, by + 3, RGB16(182, 198, 218), SF_MR);
+
+      sfFillGlassRoundRect(spr, bx, by, barW, 6, 3, TFT_WHITE, 34, 0, 0);
+      int sx0 = (int)((d.tmin - allLo) / span * (float)barW);
+      int sx1 = (int)((d.tmax - allLo) / span * (float)barW);
+      if (sx1 - sx0 < 10) {
+        sx1 = sx0 + 10;
+        if (sx1 > barW) { sx1 = barW; sx0 = max(0, barW - 10); }
+      }
+      uint16_t cL = (d.tmin < 0.0f) ? RGB16(56, 189, 248) : RGB16(52, 211, 153);
+      uint16_t cR = (d.tmax >= 20.0f) ? RGB16(249, 115, 22) : ((d.tmax > 4.0f) ? RGB16(251, 191, 36) : RGB16(125, 211, 252));
+      sfFillGradHBar(spr, bx + sx0, by, sx1 - sx0, 6, 3, cL, cR);
+
+      if (i == 0 && haveCur) {
+        float cf = constrain((curTemp - allLo) / span, 0.0f, 1.0f);
+        int dotX = bx + (int)lroundf(cf * (float)barW);
+        spr.fillCircle(dotX, by + 3, 4, TFT_WHITE);
+      }
+      sfDraw(spr, SF12, hiB, bx + barW + 5, by + 3, TFT_WHITE, SF_ML);
+    }
+  } else {
+    // Почасовая лента iOS с линией температуры
+    int n = min((int)wData.hourCount, 7);
+    if (n < 2) {
+      sfDraw(spr, SF15, "Ожидание почасового прогноза...", x + w / 2, y + h / 2 + 12, RGB16(148, 163, 184), SF_MC);
+      return;
+    }
+    float tMin = 999.0f, tMax = -999.0f;
+    for (int i = 0; i < n; i++) {
+      if (wData.hours[i].temp < tMin) tMin = wData.hours[i].temp;
+      if (wData.hours[i].temp > tMax) tMax = wData.hours[i].temp;
+    }
+    float span = (tMax - tMin) < 1.0f ? 1.0f : (tMax - tMin);
+    int colW = (w - 28) / n;
+    int xs[7], ys[7];
+    for (int i = 0; i < n; i++) {
+      xs[i] = x + 14 + i * colW + colW / 2;
+      ys[i] = y + h - 28 - (int)((wData.hours[i].temp - tMin) / span * 20.0f);
+    }
+    for (int i = 1; i < n; i++) {
+      spr.drawLine(xs[i - 1], ys[i - 1], xs[i], ys[i], RGB16(253, 224, 71));
+      spr.drawLine(xs[i - 1], ys[i - 1] + 1, xs[i], ys[i] + 1, RGB16(251, 191, 36));
+    }
+    for (int i = 0; i < n; i++) {
+      int cx = xs[i];
+      if (i == 0) sfFillGlassRoundRect(spr, x + 16, y + 32, colW - 4, h - 38, 14, TFT_WHITE, 22, 0, 0);
+      char hb[10];
+      if (i == 0) strlcpy(hb, "Сейчас", sizeof(hb));
+      else { tm lt; localtime_r(&wData.hours[i].ts, &lt); snprintf(hb, sizeof(hb), "%02d:00", lt.tm_hour); }
+      sfDraw(spr, SF12, hb, cx, y + 37, i == 0 ? TFT_WHITE : RGB16(210, 222, 236), SF_TC);
+      drawVecIcon(wData.hours[i].icon, cx, y + 66, 26);
+      if (wData.hours[i].pop >= 15) {
+        char pb[8]; snprintf(pb, sizeof(pb), "%d%%", wData.hours[i].pop);
+        sfDraw(spr, SF12, pb, cx, y + 84, RGB16(90, 200, 250), SF_TC);
+      }
+      spr.fillCircle(cx, ys[i], 3, i == 0 ? TFT_WHITE : RGB16(253, 224, 71));
+      char tb[10]; fmtTemp0(wData.hours[i].temp, tb, sizeof(tb), true);
+      sfDraw(spr, SF12, tb, cx, y + h - 16, TFT_WHITE, SF_TC);
+    }
+  }
+}
+
+static void renderIosStandByNightInternal(const tm* t, const Weather& w, const WxThemeExtra& ex) {
+  spr.fillScreen(TFT_BLACK);
+  const bool amber = v4IosIsNightAmber();
+  const uint16_t cMain = amber ? RGB16(255, 159, 10) : RGB16(255, 59, 48);
+  const uint16_t cDim  = amber ? RGB16(156, 98, 10)  : RGB16(160, 38, 32);
+  const uint16_t cBg   = amber ? RGB16(20, 11, 2)    : RGB16(20, 4, 4);
+  const uint16_t cBrd  = amber ? RGB16(82, 50, 8)    : RGB16(88, 22, 18);
+
+  drawIosTopIsland(w, ex, true, cMain, cDim);
+
+  // Дата и ближайший будильник над крупными ночными часами
+  if (t) {
+    char db[64];
+    snprintf(db, sizeof(db), "%s, %d %s", WD_FULL[t->tm_wday], t->tm_mday, MONTH_GEN[t->tm_mon]);
+    sfDrawFit(spr, db, 32, 66, 330, cDim, SF_TL, SF20, SF15, SF12);
+    // Следующий активный будильник
+    int nextH = -1, nextM = -1;
+    for (int d = 0; d < 7; d++) {
+      int wd = (t->tm_wday + d) % 7;
+      if (g_set.alarmEn[wd]) {
+        if (d == 0 && (g_set.alarmH[wd] * 60 + g_set.alarmM[wd]) <= (t->tm_hour * 60 + t->tm_min)) continue;
+        nextH = g_set.alarmH[wd]; nextM = g_set.alarmM[wd];
+        break;
+      }
+    }
+    if (nextH >= 0) {
+      char ab[20]; snprintf(ab, sizeof(ab), "Буд. %02d:%02d", nextH, nextM);
+      sfDraw(spr, SF15, ab, 492, 68, cDim, SF_TR);
+    }
+  }
+
+  // Гигантские ночные часы слева (x=22..498, y=104..376)
+  drawIosClockBox(22, 104, 476, 272, t, cMain, true, cBrd);
+
+  // Нижняя строка: восход / закат / подсказка пробуждения
+  char sunLine[88] = "Ночной режим iOS  ·  Коснитесь экрана на 30 сек";
+  if (w.hasCur && w.cur.sunrise && w.cur.sunset) {
+    tm a, b; localtime_r(&w.cur.sunrise, &a); localtime_r(&w.cur.sunset, &b);
+    snprintf(sunLine, sizeof(sunLine), "Восход %02d:%02d  ·  Закат %02d:%02d  ·  Тап — пробудить",
+             a.tm_hour, a.tm_min, b.tm_hour, b.tm_min);
+  }
+  sfDrawFit(spr, sunLine, 32, 422, 468, cDim, SF_TL, SF15, SF12, SF12);
+
+  // Правая колонка 1: Улица (518..780, y=58..248)
+  const bool  haveOutT = ex.outTFromSensor || w.hasCur;
+  const float outT     = ex.outTFromSensor ? ex.outT : w.cur.temp;
+  const bool  haveOutH = ex.outHFromSensor || w.hasCur;
+  const int   outH     = ex.outHFromSensor ? (int)lroundf(ex.outH) : w.cur.humidity;
+  const bool  haveOutP = ex.outPFromSensor || w.hasCur;
+  const int   outP     = ex.outPFromSensor ? (int)lroundf(ex.outPMmHg) : w.cur.pressureMmHg;
+  const int   pDelta   = haveOutP ? pressureDelta3h(outP) : 0;
+
+  spr.fillRoundRect(518, 58, 262, 190, 24, cBg);
+  spr.drawRoundRect(518, 58, 262, 190, 24, cBrd);
+  sfDraw(spr, SF12, ex.outTFromSensor ? "● УЛИЦА · ДАТЧИК" : "УЛИЦА · ИНТЕРНЕТ", 536, 72, cDim, SF_TL);
+
+  if (haveOutT) {
+    char tb[16]; fmtTemp1(outT, tb, sizeof(tb), true);
+    sfDrawFit(spr, tb, 764, 138, 232, cMain, SF_MR, SF68, SF34, SF26);
+  } else {
+    sfDraw(spr, SF68, "--°", 764, 138, cDim, SF_MR);
+  }
+  char desc[56] = "Нет данных";
+  if (w.hasCur && w.cur.desc[0]) { strlcpy(desc, w.cur.desc, sizeof(desc)); capitalizeRu(desc); }
+  sfDrawFit(spr, desc, 536, 192, 230, cDim, SF_TL, SF15, SF12, SF12);
+  char sub[48];
+  snprintf(sub, sizeof(sub), "Влажн. %d%%  ·  %d мм %s",
+           haveOutH ? outH : 0, haveOutP ? outP : 0, pDelta > 0 ? "↗" : (pDelta < 0 ? "↘" : "→"));
+  sfDrawFit(spr, sub, 536, 218, 230, cDim, SF_TL, SF12, SF12, SF12);
+
+  // Правая колонка 2: Дома и комнаты (518..780, y=264..456)
+  spr.fillRoundRect(518, 264, 262, 192, 24, cBg);
+  spr.drawRoundRect(518, 264, 262, 192, 24, cBrd);
+  sfDraw(spr, SF12, "ДОМА · КОМНАТЫ", 536, 278, cDim, SF_TL);
+  if (ex.homeHas) {
+    char hb[20]; fmtTemp1(ex.homeT, hb, sizeof(hb), true);
+    sfDrawFit(spr, hb, 536, 304, 162, cMain, SF_TL, SF34, SF26, SF20);
+    if (isfinite(ex.homeH) && ex.homeH > 0) {
+      snprintf(hb, sizeof(hb), "%d%%", (int)lroundf(ex.homeH));
+      sfDraw(spr, SF20, hb, 764, 314, cDim, SF_TR);
+    }
+  } else {
+    sfDraw(spr, SF26, "--.-°", 536, 308, cDim, SF_TL);
+  }
+  int wCnt = wsensorsCount(), ry = 368, listed = 0;
+  for (int i = 0; i < wCnt && listed < 3; i++) {
+    String k, lbl;
+    if (!wsensorsInfo(i, k, lbl)) continue;
+    float rt = NAN, rh = NAN, rp = NAN; uint32_t age = 0;
+    if (!wsensorsValues(i, rt, rh, rp, age) || !isfinite(rt)) continue;
+    char vb[28];
+    if (isfinite(rh) && rh > 0) snprintf(vb, sizeof(vb), "%+.1f° %d%%", (double)rt, (int)lroundf(rh));
+    else                        snprintf(vb, sizeof(vb), "%+.1f°", (double)rt);
+    int vw = sfDraw(spr, SF12, vb, 766, ry, cDim, SF_TR);
+    int nameW = 766 - vw - 544;
+    if (nameW > 24) {
+      spr.setClipRect(536, ry - 2, nameW, 20);
+      sfDraw(spr, SF12, lbl.length() ? lbl.c_str() : k.c_str(), 536, ry, cDim, SF_TL);
+      spr.clearClipRect();
+    }
+    ry += 24;
+    listed++;
+  }
+}
+
+static void copyUtf8Prefix(char* dst, size_t dstSz, const char* src, int maxChars) {
+  if (!dst || dstSz == 0) return;
+  size_t out = 0;
+  int chars = 0;
+  const uint8_t* p = (const uint8_t*)(src ? src : "");
+  while (*p && chars < maxChars) {
+    size_t clen = 1;
+    if ((*p & 0xE0) == 0xC0) clen = 2;
+    else if ((*p & 0xF0) == 0xE0) clen = 3;
+    else if ((*p & 0xF8) == 0xF0) clen = 4;
+    if (out + clen >= dstSz) break;
+    for (size_t k = 0; k < clen && p[k]; k++) dst[out++] = (char)p[k];
+    p += clen;
+    chars++;
+  }
+  dst[out] = '\0';
+}
+
+static void renderTheme5(const tm* t, const Weather& w, const WxThemeExtra& ex) {
+  uint8_t style = v4IosGetStyle();
+  if (v4IsIosNightActive() || style == 2) {
+    renderIosStandByNightInternal(t, w, ex);
+    return;
+  }
+
+  SceneKind sk = w.hasCur ? iconToScene(w.cur.icon) : SK_CLOUD;
+  uint16_t cTop, cMid, cBot, cAcc;
+  skyColors(sk, cTop, cMid, cBot, cAcc);
+
+  // Живой плавный iOS-градиент неба + частицы
+  sfFillGradient(spr, 0, 0, 800, 480, cTop, cMid, cBot, true);
+  drawSkyParticles(sk, 800, 480);
+
+  drawIosTopIsland(w, ex, false, 0, 0);
+
+  const bool  haveOutT = ex.outTFromSensor || w.hasCur;
+  const float outT     = ex.outTFromSensor ? ex.outT : w.cur.temp;
+  const bool  haveOutH = ex.outHFromSensor || w.hasCur;
+  const int   outH     = ex.outHFromSensor ? (int)lroundf(ex.outH) : w.cur.humidity;
+  const bool  haveOutP = ex.outPFromSensor || w.hasCur;
+  const int   outP     = ex.outPFromSensor ? (int)lroundf(ex.outPMmHg) : w.cur.pressureMmHg;
+  const int   pDelta   = haveOutP ? pressureDelta3h(outP) : 0;
+
+  // Вторая комната из Wi-Fi датчиков (UTF-8 безопасно, без обрезания букв)
+  char room2Txt[40] = "";
+  char room2ShortT[16] = "";
+  int wCnt = wsensorsCount();
+  for (int i = 0; i < wCnt; i++) {
+    String k, lbl;
+    if (!wsensorsInfo(i, k, lbl)) continue;
+    float rt = NAN, rh = NAN, rp = NAN; uint32_t age = 0;
+    if (!wsensorsValues(i, rt, rh, rp, age) || !isfinite(rt)) continue;
+    if (ex.outTFromSensor && fabsf(rt - ex.outT) < 0.05f) continue;
+    if (ex.homeHas && fabsf(rt - ex.homeT) < 0.05f && (!isfinite(rh) || fabsf(rh - ex.homeH) < 1.0f)) continue;
+    char shortNm[24];
+    copyUtf8Prefix(shortNm, sizeof(shortNm), lbl.length() ? lbl.c_str() : k.c_str(), 7);
+    if (isfinite(rh) && rh > 0) snprintf(room2Txt, sizeof(room2Txt), "%s %+.1f° %d%%", shortNm, (double)rt, (int)lroundf(rh));
+    else                        snprintf(room2Txt, sizeof(room2Txt), "%s %+.1f°", shortNm, (double)rt);
+    snprintf(room2ShortT, sizeof(room2ShortT), "%+.1f°", (double)rt);
+    break;
+  }
+
+  if (style == 1) {
+    // ============ ПОДСТИЛЬ 1: iOS Lock Screen ============
+    char topLine[96] = "";
+    char desc[48] = "";
+    if (w.hasCur && w.cur.desc[0]) { strlcpy(desc, w.cur.desc, sizeof(desc)); capitalizeRu(desc); }
+    if (t) snprintf(topLine, sizeof(topLine), "%s, %d %s%s%s", WD_FULL[t->tm_wday], t->tm_mday,
+                    MONTH_GEN[t->tm_mon], desc[0] ? "  ·  " : "", desc);
+    sfDrawFit(spr, topLine, 400, 56, 740, RGB16(240, 246, 255), SF_TC, SF20, SF15, SF12);
+
+    drawIosClockBox(130, 84, 540, 144, t, rgb24(g_clockColor), false, 0);
+
+    // 4 карточки-компликации (y=236..318)
+    const int cy = 236, ch = 82, gap = 12, cw = (764 - gap * 3) / 4;
+
+    // 1. Улица
+    int c1x = 18;
+    sfFillGlassRoundRect(spr, c1x, cy, cw, ch, 20, RGB16(10, 18, 34), 144,
+                         ex.outTFromSensor ? RGB16(52, 211, 153) : TFT_WHITE, ex.outTFromSensor ? 160 : 48);
+    drawVecIcon(w.hasCur ? w.cur.icon : "03d", c1x + 32, cy + 41, 38);
+    char tb[16] = "--°";
+    if (haveOutT) fmtTemp1(outT, tb, sizeof(tb), true);
+    sfDrawFit(spr, tb, c1x + 60, cy + 16, cw - 68, outT < 0.0f ? RGB16(158, 224, 255) : TFT_WHITE,
+              SF_TL, SF26, SF20, SF15);
+    sfDraw(spr, SF12, ex.outTFromSensor ? "● ДАТЧИК" : "ИНТЕРНЕТ", c1x + 60, cy + 54,
+           ex.outTFromSensor ? RGB16(110, 231, 183) : RGB16(125, 211, 252), SF_TL);
+
+    // 2. Дома
+    int c2x = c1x + cw + gap;
+    sfFillGlassRoundRect(spr, c2x, cy, cw, ch, 20, RGB16(10, 18, 34), 144, TFT_WHITE, 48);
+    sfIconHouse(spr, c2x + 12, cy + 11, 12, RGB16(125, 211, 252));
+    sfDraw(spr, SF12, "ДОМА", c2x + 28, cy + 11, RGB16(125, 211, 252), SF_TL);
+    if (ex.homeHas) {
+      char hb[20]; fmtTemp1(ex.homeT, hb, sizeof(hb), true);
+      sfDrawFit(spr, hb, c2x + 12, cy + 31, cw - 24, TFT_WHITE, SF_TL, SF26, SF20, SF15);
+      char sub[36] = "";
+      if (isfinite(ex.homeH) && ex.homeH > 0) {
+        if (room2ShortT[0]) snprintf(sub, sizeof(sub), "Вл. %d%% · %s", (int)lroundf(ex.homeH), room2ShortT);
+        else                snprintf(sub, sizeof(sub), "Влажность %d%%", (int)lroundf(ex.homeH));
+      } else if (room2ShortT[0]) {
+        snprintf(sub, sizeof(sub), "Комн. 2: %s", room2ShortT);
+      }
+      spr.setClipRect(c2x + 10, cy + 58, cw - 20, 20);
+      sfDraw(spr, SF12, sub, c2x + 12, cy + 62, RGB16(188, 206, 226), SF_TL);
+      spr.clearClipRect();
+    } else {
+      sfDraw(spr, SF20, "нет датч.", c2x + 12, cy + 38, RGB16(148, 163, 184), SF_TL);
+    }
+
+    // 3. Давление и AQI
+    int c3x = c2x + cw + gap;
+    sfFillGlassRoundRect(spr, c3x, cy, cw, ch, 20, RGB16(10, 18, 34), 144, TFT_WHITE, 48);
+    sfDraw(spr, SF12, "ДАВЛЕНИЕ · AQI", c3x + 12, cy + 11, RGB16(167, 243, 208), SF_TL);
+    char pb[28];
+    if (haveOutP) snprintf(pb, sizeof(pb), "%d мм %s", outP, pDelta > 0 ? "↗" : (pDelta < 0 ? "↘" : "→"));
+    else strlcpy(pb, "-- мм", sizeof(pb));
+    sfDrawFit(spr, pb, c3x + 12, cy + 32, cw - 20, TFT_WHITE, SF_TL, SF20, SF15, SF12);
+    AirData air; extraGetAir(air);
+    spr.setClipRect(c3x + 10, cy + 58, cw - 20, 20);
+    if (air.hasOut) {
+      snprintf(pb, sizeof(pb), "AQI %d · %s", air.aqi, air.aqi <= 40 ? "Чисто" : (air.aqi <= 60 ? "Норма" : "Средне"));
+      sfDraw(spr, SF12, pb, c3x + 12, cy + 62, air.aqi <= 40 ? RGB16(110, 231, 183) : RGB16(251, 191, 36), SF_TL);
+    } else if (w.hasCur) {
+      snprintf(pb, sizeof(pb), "Ветер %.1f м/с", (double)w.cur.wind);
+      sfDraw(spr, SF12, pb, c3x + 12, cy + 62, RGB16(125, 211, 252), SF_TL);
+    }
+    spr.clearClipRect();
+
+    // 4. Солнце
+    int c4x = c3x + cw + gap;
+    sfFillGlassRoundRect(spr, c4x, cy, cw, ch, 20, RGB16(10, 18, 34), 144, TFT_WHITE, 48);
+    drawSunArc(c4x + 4, cy + 8, cw - 8, ch - 12, w.hasCur ? w.cur.sunrise : 0, w.hasCur ? w.cur.sunset : 0);
+
+    drawIosBottomDock(18, 328, 764, 140, w, outT, haveOutT);
+    return;
+  }
+
+  // ============ ПОДСТИЛЬ 0: iOS StandBy · Стекло ============
+  // Левая карточка часов + дата + дома (18..444, y=50..314)
+  sfFillGlassRoundRect(spr, 18, 50, 426, 264, 24, RGB16(10, 18, 34), 142, TFT_WHITE, 50);
+  if (t) {
+    char db[64];
+    snprintf(db, sizeof(db), "%s, %d %s", WD_FULL[t->tm_wday], t->tm_mday, MONTH_GEN[t->tm_mon]);
+    sfDrawFit(spr, db, 231, 64, 400, RGB16(253, 224, 71), SF_TC, SF15, SF15, SF12);
+  }
+
+  drawIosClockBox(28, 88, 406, 158, t, rgb24(g_clockColor), false, 0);
+
+  // Линия-разделитель + полоса «Дома» внутри карточки часов (аккуратный интервал до второй комнаты)
+  sfFillGlassRoundRect(spr, 36, 256, 390, 1, 0, TFT_WHITE, 38, 0, 0);
+  sfIconHouse(spr, 34, 276, 15, RGB16(125, 211, 252));
+  sfDraw(spr, SF12, "Дома", 54, 285, RGB16(125, 211, 252), SF_ML);
+  if (ex.homeHas) {
+    char hb[20]; fmtTemp1(ex.homeT, hb, sizeof(hb), true);
+    int nw = sfDraw(spr, SF20, hb, 96, 285, TFT_WHITE, SF_ML);
+    if (isfinite(ex.homeH) && ex.homeH > 0) {
+      snprintf(hb, sizeof(hb), "%d%%", (int)lroundf(ex.homeH));
+      sfIconDrop(spr, 105 + nw, 285, 12, RGB16(125, 211, 252));
+      sfDraw(spr, SF15, hb, 114 + nw, 285, RGB16(210, 226, 242), SF_ML);
+    }
+  } else {
+    sfDraw(spr, SF15, "нет датчика", 96, 285, RGB16(148, 163, 184), SF_ML);
+  }
+  if (room2Txt[0]) {
+    sfFillGlassRoundRect(spr, 256, 270, 174, 30, 15, TFT_WHITE, 24, TFT_WHITE, 32);
+    spr.setClipRect(262, 272, 162, 26);
+    sfDraw(spr, SF12, room2Txt, 343, 285, RGB16(230, 238, 248), SF_MC);
+    spr.clearClipRect();
+  }
+
+  // Правая верхняя карточка текущей погоды (456..782, y=50..216)
+  sfFillGlassRoundRect(spr, 456, 50, 326, 166, 24, RGB16(10, 18, 34), 142,
+                       ex.outTFromSensor ? RGB16(52, 211, 153) : TFT_WHITE,
+                       ex.outTFromSensor ? 165 : 50);
+  drawSourceBadge(470, 62, ex.outTFromSensor, ex.outSourceLabel);
+  if (haveOutH) {
+    char hb[16]; snprintf(hb, sizeof(hb), "%d%%", outH);
+    int hw = sfTextWidth(SF15, hb);
+    sfIconDrop(spr, 766 - hw - 10, 75, 13, RGB16(125, 211, 252));
+    sfDraw(spr, SF15, hb, 766, 75, RGB16(214, 226, 240), SF_MR);
+  }
+  drawVecIcon(w.hasCur ? w.cur.icon : "03d", 514, 132, 62);
+  if (haveOutT) {
+    char tb[16]; fmtTemp1(outT, tb, sizeof(tb), true);
+    sfDrawFit(spr, tb, 768, 132, 210, outT < 0.0f ? RGB16(158, 224, 255) : TFT_WHITE,
+              SF_MR, SF68, SF34, SF26);
+  } else {
+    sfDraw(spr, SF68, "--°", 768, 132, RGB16(148, 163, 184), SF_MR);
+  }
+  char desc[56] = "Нет данных";
+  if (w.hasCur && w.cur.desc[0]) { strlcpy(desc, w.cur.desc, sizeof(desc)); capitalizeRu(desc); }
+  sfDrawFit(spr, desc, 472, 174, 296, TFT_WHITE, SF_TL, SF15, SF12, SF12);
+
+  if (w.hasCur) {
+    char fs[12], fLine[28]; fmtTemp0(w.cur.feels, fs, sizeof(fs), true);
+    snprintf(fLine, sizeof(fLine), "Ощущ. %s", fs);
+    sfDraw(spr, SF12, fLine, 472, 196, RGB16(194, 210, 230), SF_TL);
+    if (w.dayCount > 0) {
+      char hi[10], lo[10], hl[32];
+      fmtTemp0(w.days[0].tmax, hi, sizeof(hi), true);
+      fmtTemp0(w.days[0].tmin, lo, sizeof(lo), true);
+      snprintf(hl, sizeof(hl), "Макс %s · Мин %s", hi, lo);
+      sfDraw(spr, SF12, hl, 768, 196, RGB16(194, 210, 230), SF_TR);
+    }
+  }
+
+  // Правые 2 мини-виджета: Ветер/Барометр + Дуга Солнца (y=226..314)
+  drawIosBaroWind(456, 226, 158, 88, w, haveOutP, outP, pDelta, ex.outPFromSensor);
+  sfFillGlassRoundRect(spr, 624, 226, 158, 88, 20, RGB16(10, 18, 34), 140, TFT_WHITE, 48);
+  sfDraw(spr, SF12, "СОЛНЦЕ", 636, 235, RGB16(178, 198, 222), SF_TL);
+  drawSunArc(628, 246, 150, 64, w.hasCur ? w.cur.sunrise : 0, w.hasCur ? w.cur.sunset : 0);
+
+  // Нижний стеклянный док прогноза (5 дней / По часам)
+  drawIosBottomDock(18, 326, 764, 142, w, outT, haveOutT);
+}
+
+void uiWxThemeRenderIosNight(const tm* t, const Weather& w, const WxThemeExtra& ex) {
+  if (!sprReady) uiWxThemeOpen();
+  if (!sprReady) return;
+  static uint32_t lastNightSig = 0;
+  static uint32_t lastNightMs  = 0;
+  uint32_t nowMs = millis();
+  uint32_t sig = calcThemeSig(t, w, ex) ^ 0xA55A0001UL;
+  if (g_clockFont == 6) sig ^= ((nowMs / 500UL) & 1UL) << 29;
+  if (!forceRedraw && sig == lastNightSig && (uint32_t)(nowMs - lastNightMs) < 1000UL) return;
+  lastNightSig = sig;
+  lastNightMs  = nowMs;
+  forceRedraw  = false;
+
+  renderIosStandByNightInternal(t, w, ex);
+  sfNavToastDrawSprite(spr);
+  // В ночном iOS StandBy цвета уже чистые красный/янтарный на чёрном — не искажаем их красным фильтром
+  bool savedRed = g_nightRedActive;
+  g_nightRedActive = false;
+  gfxPushSpriteDiff(spr);
+  g_nightRedActive = savedRed;
+}
+
 bool uiWxThemeTouch(int x, int y) {
-  // Кнопка «Прочитано» на активном семейном стикере из Telegram (на любой теме 1..4)
+  // Кнопка «Прочитано» на активном семейном стикере из Telegram (на любой теме 1..5)
   V4Sticker stk; v4StickerGet(stk);
   if (stk.active && stk.text[0] && y >= 426 && y <= 478 && x >= 610 && x <= 786) {
     v4StickerAck();
     forceRedraw = true;
     return true;
+  }
+  if (g_weatherTheme == 5) {
+    // Верхняя капсула Dynamic Island (y <= 48, x=150..650): подтвердить стикер или запустить голосовой брифинг
+    if (y <= 48 && x >= 150 && x <= 650) {
+      if (stk.active && stk.text[0]) {
+        v4StickerAck();
+      } else if (timerIsRinging()) {
+        timerAck();
+      } else {
+        integrationsQueueCommand(IG_CMD_SPEAK, 0);
+        sfNavToastShow("Голосовой брифинг...", 0, 1, RGB16(56, 189, 248), 1600);
+      }
+      forceRedraw = true;
+      return true;
+    }
+    uint8_t st = v4IosGetStyle();
+    // Нижний док прогноза (y >= 324, кроме ночного стиля): переключить 5 дней <-> По часам
+    if (st != 2 && !v4IsIosNightActive() && y >= 324) {
+      s_iosHourly = !s_iosHourly;
+      sfNavToastShow(s_iosHourly ? "iOS: Почасовой прогноз" : "iOS: Прогноз на 5 дней",
+                     s_iosHourly ? 1 : 0, 2, RGB16(56, 189, 248), 1200);
+      forceRedraw = true;
+      return true;
+    }
+    // Тап по карточке часов: переключить подстиль iOS (StandBy Стекло -> Lock Screen -> StandBy Ночь)
+    bool hitClock = (st == 0 && x >= 18 && x <= 444 && y >= 50 && y <= 314) ||
+                    (st == 1 && x >= 120 && x <= 680 && y >= 50 && y <= 230) ||
+                    (st == 2 && x >= 18 && x <= 500 && y >= 58 && y <= 410);
+    if (hitClock) {
+      uint8_t nextSt = (st + 1) % 3;
+      v4IosSetStyle(nextSt);
+      static const char* const ST_NAMES[3] = {
+        "iOS StandBy · Стекло", "iOS Lock Screen", "iOS StandBy · Ночь"
+      };
+      sfNavToastShow(ST_NAMES[nextSt], nextSt, 3, RGB16(251, 191, 36), 1400);
+      forceRedraw = true;
+      return true;
+    }
+    return false;
   }
   if (g_weatherTheme != 4) return false;
   // 2 кнопки Умного дома на Теме 4: y=122..184, x=428..592 и 602..766
@@ -1412,7 +2046,13 @@ void uiWxThemeTick(const tm* t, const Weather& w, const WxThemeExtra& ex) {
   if (g_weatherTheme == 1)      renderTheme1(t, w, ex);
   else if (g_weatherTheme == 2) renderTheme2(t, w, ex);
   else if (g_weatherTheme == 3) renderTheme3(t, w, ex);
-  else                          renderTheme4(t, w, ex);
+  else if (g_weatherTheme == 4) renderTheme4(t, w, ex);
+  else                          renderTheme5(t, w, ex);
+
+  // Живая капсула Dynamic Island поверх тем 1..4 при активном событии (таймер, автобус <=5 мин, озвучка)
+  if (g_weatherTheme >= 1 && g_weatherTheme <= 4) {
+    uiStyleDrawDynamicIsland(spr, false);
+  }
 
   // Семейный стикер из Telegram (приоритетнее обычной заметки, с кнопкой «Прочитано»)
   V4Sticker stk; v4StickerGet(stk);
@@ -1437,5 +2077,13 @@ void uiWxThemeTick(const tm* t, const Weather& w, const WxThemeExtra& ex) {
   }
 
   sfNavToastDrawSprite(spr);
-  gfxPushSpriteDiff(spr);
+  bool iosNightStyle = (g_weatherTheme == 5 && (v4IosGetStyle() == 2 || v4IsIosNightActive()));
+  if (iosNightStyle) {
+    bool savedRed = g_nightRedActive;
+    g_nightRedActive = false;
+    gfxPushSpriteDiff(spr);
+    g_nightRedActive = savedRed;
+  } else {
+    gfxPushSpriteDiff(spr);
+  }
 }

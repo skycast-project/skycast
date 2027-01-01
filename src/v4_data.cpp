@@ -5,6 +5,8 @@
 #include "telegram.h"
 #include "weather.h"
 #include "wsensors.h"
+#include "audio_engine.h"
+#include "transport.h"
 #include <LittleFS.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -41,6 +43,8 @@ struct V4State {
   uint32_t lastPeakAlertMs  = 0;
   int      lastFrostYday    = -1;
   int      lastBillRemYday  = -1;
+  int      lastVoiceMornYd  = -1;
+  int      lastVoiceEveYd   = -1;
 
   // Живые данные калибровки давления из Open-Meteo
   float    presInetMslHpa   = NAN;
@@ -62,6 +66,10 @@ static volatile bool     s_dirty   = false;
 static uint32_t          s_dirtyAt = 0;
 static volatile bool     s_weeklyBackupDue = false;
 static volatile bool     s_presFetchReq    = false;
+static volatile bool     s_voiceBriefDue   = false;
+static volatile bool     s_voiceBriefEve   = false;
+static uint32_t          s_nightWakeUntil  = 0;
+static bool              s_iosNightManual  = false;
 
 struct V4Lock {
   SemaphoreHandle_t m;
@@ -122,11 +130,33 @@ static void initDefaultsLocked(V4State& st) {
 
   st.lastFrostYday = -1;
   st.lastBillRemYday = -1;
+  st.lastVoiceMornYd = -1;
+  st.lastVoiceEveYd  = -1;
   st.flags.presElevM = NAN;
   st.presInetMslHpa = NAN;
   st.presInetSurfHpa = NAN;
   st.presInetTempC = 15.0f;
   strlcpy(st.presStatus, "Нажмите «Калибровать»", sizeof(st.presStatus));
+
+  // Дефолты v4.2: iOS StandBy, Dynamic Island, голосовой брифинг, фейерверк
+  st.flags.iosStyle        = 0;
+  st.flags.iosNightAuto    = true;
+  st.flags.iosNightAmber   = false;
+  st.flags.dynamicIslandEn = true;
+  st.flags.voiceMornEn     = true;
+  st.flags.voiceMornH      = 8;
+  st.flags.voiceMornM      = 0;
+  st.flags.voiceEveEn      = false;
+  st.flags.voiceEveH       = 21;
+  st.flags.voiceEveM       = 0;
+  st.flags.voiceAfterAlarm = true;
+  st.flags.fwEn            = true;
+  st.flags.fwMask          = 0x01FF;
+  st.flags.fwTimeOn        = false;
+  st.flags.fwFromMin       = 0;
+  st.flags.fwTillMin       = 1439;
+  st.flags.fwDurSec        = 45;
+  strlcpy(st.flags.fwCaption, "С Новым годом!", sizeof(st.flags.fwCaption));
 }
 
 // ---------- Кольцевой журнал в PSRAM ----------
@@ -357,6 +387,26 @@ static void exportToJsonLocked(const V4State& st, JsonObject out) {
   fl["pmm"] = st.flags.presManualMm;
   if (isfinite(st.flags.presElevM)) fl["pel"] = st.flags.presElevM;
   fl["pao"] = st.flags.presAutoOffHpa;
+
+  // v4.2 поля
+  fl["iosSt"]  = st.flags.iosStyle;
+  fl["iosNA"]  = st.flags.iosNightAuto;
+  fl["iosAmb"] = st.flags.iosNightAmber;
+  fl["diEn"]   = st.flags.dynamicIslandEn;
+  fl["vmE"]    = st.flags.voiceMornEn;
+  fl["vmH"]    = st.flags.voiceMornH;
+  fl["vmM"]    = st.flags.voiceMornM;
+  fl["veE"]    = st.flags.voiceEveEn;
+  fl["veH"]    = st.flags.voiceEveH;
+  fl["veM"]    = st.flags.voiceEveM;
+  fl["vaE"]    = st.flags.voiceAfterAlarm;
+  fl["fwE"]    = st.flags.fwEn;
+  fl["fwM"]    = st.flags.fwMask;
+  fl["fwTO"]   = st.flags.fwTimeOn;
+  fl["fwF"]    = st.flags.fwFromMin;
+  fl["fwT"]    = st.flags.fwTillMin;
+  fl["fwD"]    = st.flags.fwDurSec;
+  fl["fwC"]    = st.flags.fwCaption;
 }
 
 static void importFromJsonLocked(V4State& st, JsonObjectConst in) {
@@ -521,6 +571,25 @@ static void importFromJsonLocked(V4State& st, JsonObjectConst in) {
     if (!fl["pmm"].isNull()) st.flags.presManualMm = constrain(fl["pmm"].as<float>(), -30.0f, 30.0f);
     if (!fl["pel"].isNull()) st.flags.presElevM = fl["pel"].as<float>();
     if (!fl["pao"].isNull()) st.flags.presAutoOffHpa = constrain(fl["pao"].as<float>(), -60.0f, 60.0f);
+
+    if (!fl["iosSt"].isNull())  st.flags.iosStyle        = (uint8_t)constrain(fl["iosSt"].as<int>(), 0, 2);
+    if (!fl["iosNA"].isNull())  st.flags.iosNightAuto    = fl["iosNA"].as<bool>();
+    if (!fl["iosAmb"].isNull()) st.flags.iosNightAmber   = fl["iosAmb"].as<bool>();
+    if (!fl["diEn"].isNull())   st.flags.dynamicIslandEn = fl["diEn"].as<bool>();
+    if (!fl["vmE"].isNull())    st.flags.voiceMornEn     = fl["vmE"].as<bool>();
+    if (!fl["vmH"].isNull())    st.flags.voiceMornH      = (uint8_t)constrain(fl["vmH"].as<int>(), 0, 23);
+    if (!fl["vmM"].isNull())    st.flags.voiceMornM      = (uint8_t)constrain(fl["vmM"].as<int>(), 0, 59);
+    if (!fl["veE"].isNull())    st.flags.voiceEveEn      = fl["veE"].as<bool>();
+    if (!fl["veH"].isNull())    st.flags.voiceEveH       = (uint8_t)constrain(fl["veH"].as<int>(), 0, 23);
+    if (!fl["veM"].isNull())    st.flags.voiceEveM       = (uint8_t)constrain(fl["veM"].as<int>(), 0, 59);
+    if (!fl["vaE"].isNull())    st.flags.voiceAfterAlarm = fl["vaE"].as<bool>();
+    if (!fl["fwE"].isNull())    st.flags.fwEn            = fl["fwE"].as<bool>();
+    if (!fl["fwM"].isNull())    st.flags.fwMask          = (uint16_t)(fl["fwM"].as<int>() & 0x03FF);
+    if (!fl["fwTO"].isNull())   st.flags.fwTimeOn        = fl["fwTO"].as<bool>();
+    if (!fl["fwF"].isNull())    st.flags.fwFromMin       = (uint16_t)constrain(fl["fwF"].as<int>(), 0, 1439);
+    if (!fl["fwT"].isNull())    st.flags.fwTillMin       = (uint16_t)constrain(fl["fwT"].as<int>(), 0, 1439);
+    if (!fl["fwD"].isNull())    st.flags.fwDurSec        = (uint8_t)constrain(fl["fwD"].as<int>(), 10, 180);
+    if (!fl["fwC"].isNull())    strlcpy(st.flags.fwCaption, fl["fwC"] | "С Новым годом!", sizeof(st.flags.fwCaption));
   }
 }
 
@@ -873,6 +942,22 @@ void v4Tick(const Weather& wx, const tm* t, float effOutT, float homeT, int effP
       s_st->flags.lastBackupYday = t->tm_yday;
       s_weeklyBackupDue = true;
       v4MarkDirty();
+    }
+
+    // 8) Расписание утреннего и вечернего голосового брифинга (через динамик)
+    if (t) {
+      if (s_st->flags.voiceMornEn && t->tm_hour == s_st->flags.voiceMornH &&
+          t->tm_min == s_st->flags.voiceMornM && s_st->lastVoiceMornYd != t->tm_yday) {
+        s_st->lastVoiceMornYd = t->tm_yday;
+        s_voiceBriefEve = false;
+        s_voiceBriefDue = true;
+      }
+      if (s_st->flags.voiceEveEn && t->tm_hour == s_st->flags.voiceEveH &&
+          t->tm_min == s_st->flags.voiceEveM && s_st->lastVoiceEveYd != t->tm_yday) {
+        s_st->lastVoiceEveYd = t->tm_yday;
+        s_voiceBriefEve = true;
+        s_voiceBriefDue = true;
+      }
     }
   }
 
@@ -1651,4 +1736,227 @@ void v4PresBackgroundFetch() {
         isfinite(msl) ? (double)msl : 0.0,
         isfinite(surf) ? (double)surf : 0.0,
         (double)s_st->flags.presAutoOffHpa);
+}
+
+// ============================================================================
+// SKYCAST v4.2: iOS StandBy, Ночная шторка, Голосовой брифинг, Фейерверк
+// ============================================================================
+uint8_t v4IosGetStyle() {
+  if (!s_st) return 0;
+  V4Lock lk(s_mux);
+  return s_st->flags.iosStyle <= 2 ? s_st->flags.iosStyle : 0;
+}
+
+void v4IosSetStyle(uint8_t style) {
+  if (!s_st) return;
+  {
+    V4Lock lk(s_mux);
+    s_st->flags.iosStyle = style % 3;
+  }
+  v4MarkDirty();
+}
+
+bool v4IosIsNightAmber() {
+  if (!s_st) return false;
+  V4Lock lk(s_mux);
+  return s_st->flags.iosNightAmber;
+}
+
+bool v4DynamicIslandEnabled() {
+  if (!s_st) return true;
+  V4Lock lk(s_mux);
+  return s_st->flags.dynamicIslandEn;
+}
+
+void v4NightWakeTrigger(uint32_t wakeMs) {
+  uint32_t until = millis() + wakeMs;
+  s_nightWakeUntil = until ? until : 1;
+}
+
+bool v4NightIsAwake() {
+  return s_nightWakeUntil != 0 && (int32_t)(millis() - s_nightWakeUntil) < 0;
+}
+
+void v4IosNightSetManual(bool on) {
+  s_iosNightManual = on;
+  if (on) s_nightWakeUntil = 0;
+  s_ver++;
+  v4Log("UI", "iOS StandBy Ночь (вручную): %s", on ? "ВКЛ" : "ВЫКЛ");
+}
+
+bool v4IosNightGetManual() {
+  return s_iosNightManual;
+}
+
+bool v4IsIosNightActive() {
+  if (s_iosNightManual) return !v4NightIsAwake();
+  if (!s_st) return false;
+  bool autoEn = false;
+  {
+    V4Lock lk(s_mux);
+    autoEn = s_st->flags.iosNightAuto;
+  }
+  if (!autoEn) return false;
+  if (!nightNow()) return false;
+  return !v4NightIsAwake();
+}
+
+bool v4TakeVoiceBriefingDue(bool& isEvening) {
+  if (!s_voiceBriefDue) return false;
+  s_voiceBriefDue = false;
+  isEvening = s_voiceBriefEve;
+  return true;
+}
+
+bool v4VoiceAfterAlarmEnabled() {
+  if (!s_st) return true;
+  V4Lock lk(s_mux);
+  return s_st->flags.voiceAfterAlarm;
+}
+
+static const char* ruWord(int n, const char* w1, const char* w2, const char* w5) {
+  int a = abs(n) % 100;
+  int b = a % 10;
+  if (a >= 11 && a <= 19) return w5;
+  if (b == 1) return w1;
+  if (b >= 2 && b <= 4) return w2;
+  return w5;
+}
+
+void v4SpeakBriefing(const Weather& wx, const tm* t, bool evening,
+                     bool hasOutSensor, float outT, bool hasHome, float homeT, float homeH,
+                     bool forceManual) {
+  if (!forceManual && v4IsDndActive()) {
+    v4Log("VOICE", "Голосовой брифинг пропущен (режим DND)");
+    return;
+  }
+  audioSpeakClear();
+
+  // Фраза 1: приветствие, время и текущая температура улицы
+  char p1[190];
+  int hh = t ? t->tm_hour : 0;
+  int mm = t ? t->tm_min  : 0;
+  const char* greet = evening ? "Добрый вечер!" : (hh < 12 ? "Доброе утро!" : (hh < 18 ? "Добрый день!" : "Добрый вечер!"));
+  float effT = hasOutSensor ? outT : (wx.hasCur ? wx.cur.temp : NAN);
+  if (isfinite(effT)) {
+    int ti = (int)lroundf(effT);
+    const char* sign = ti > 0 ? "плюс " : (ti < 0 ? "минус " : "");
+    char condBuf[56] = "";
+    if (wx.hasCur && wx.cur.desc[0]) snprintf(condBuf, sizeof(condBuf), ", %s", wx.cur.desc);
+    snprintf(p1, sizeof(p1), "%s Сейчас %d %s %d %s. На улице %s%d %s%s.",
+             greet, hh, ruWord(hh, "час", "часа", "часов"),
+             mm, ruWord(mm, "минута", "минуты", "минут"),
+             sign, abs(ti), ruWord(ti, "градус", "градуса", "градусов"), condBuf);
+  } else {
+    snprintf(p1, sizeof(p1), "%s Сейчас %d %s %d %s.",
+             greet, hh, ruWord(hh, "час", "часа", "часов"),
+             mm, ruWord(mm, "минута", "минуты", "минут"));
+  }
+  audioSpeakQueue(p1);
+
+  // Фраза 2: прогноз на день/завтра и совет по одежде
+  if (wx.dayCount >= (evening ? 2 : 1)) {
+    const DayWx& d = wx.days[evening ? 1 : 0];
+    int tmin = (int)lroundf(d.tmin), tmax = (int)lroundf(d.tmax);
+    char p2[190];
+    char popBuf[48] = "";
+    if (d.pop >= 25) snprintf(popBuf, sizeof(popBuf), ", вероятность осадков %d процентов", d.pop);
+    snprintf(p2, sizeof(p2), "%s от %s%d до %s%d %s%s.",
+             evening ? "Завтра ожидается" : "Сегодня днём",
+             tmin > 0 ? "плюс " : (tmin < 0 ? "минус " : ""), abs(tmin),
+             tmax > 0 ? "плюс " : (tmax < 0 ? "минус " : ""), abs(tmax),
+             ruWord(tmax, "градус", "градуса", "градусов"), popBuf);
+    audioSpeakQueue(p2);
+  }
+
+  // Фраза 3: микроклимат дома + совет
+  if (hasHome && isfinite(homeT)) {
+    int ht = (int)lroundf(homeT);
+    char p3[190];
+    if (isfinite(homeH) && homeH > 0) {
+      int rh = (int)lroundf(homeH);
+      const char* airHint = (rh < 30) ? " Воздух сухой, включите увлажнитель." :
+                            (rh > 68) ? " Повышенная влажность, пора проветрить." : "";
+      snprintf(p3, sizeof(p3), "Дома %d %s, влажность %d процентов.%s",
+               ht, ruWord(ht, "градус", "градуса", "градусов"), rh, airHint);
+    } else {
+      snprintf(p3, sizeof(p3), "Дома %d %s.", ht, ruWord(ht, "градус", "градуса", "градусов"));
+    }
+    audioSpeakQueue(p3);
+  }
+
+  // Фраза 4: ближайший автобус (если есть данные транспорта и не вечер)
+  if (!evening) {
+    char bNum[16] = "", bStop[48] = "";
+    int bMin = -1;
+    if (transportNextBus(bNum, sizeof(bNum), bStop, sizeof(bStop), bMin) && bMin >= 0 && bMin <= 45) {
+      char p4[160];
+      if (bMin == 0) snprintf(p4, sizeof(p4), "Ближайший автобус номер %s прибывает прямо сейчас.", bNum);
+      else snprintf(p4, sizeof(p4), "Ближайший автобус номер %s через %d %s.",
+                    bNum, bMin, ruWord(bMin, "минуту", "минуты", "минут"));
+      audioSpeakQueue(p4);
+    }
+  }
+
+  uint8_t vol = nightNow() ? g_set.volChimeNight : g_set.volChimeDay;
+  if (vol < 8) vol = 14;
+  audioSpeakStart(vol);
+  v4Log("VOICE", "Запущен голосовой брифинг (%s, громкость %u)", evening ? "вечер" : "утро", (unsigned)vol);
+}
+
+bool v4HolidayTimeAllowed(const tm& ti) {
+  if (!s_st) return true;
+  bool timeOn; uint16_t fromM, tillM;
+  {
+    V4Lock lk(s_mux);
+    timeOn = s_st->flags.fwTimeOn;
+    fromM  = s_st->flags.fwFromMin % 1440;
+    tillM  = s_st->flags.fwTillMin % 1440;
+  }
+  if (!timeOn || fromM == tillM) return true;
+  int now = ti.tm_hour * 60 + ti.tm_min;
+  return fromM < tillM ? (now >= fromM && now < tillM) : (now >= fromM || now < tillM);
+}
+
+String v4HolidayGreetingForDate(const tm& ti) {
+  uint16_t mask = 0x01FF;
+  char cap[48] = "С Новым годом!";
+  if (s_st) {
+    V4Lock lk(s_mux);
+    mask = s_st->flags.fwMask;
+    strlcpy(cap, s_st->flags.fwCaption, sizeof(cap));
+  }
+  int m = ti.tm_mon + 1, d = ti.tm_mday;
+  if ((mask & (1u << 9)) && cap[0]) return String(cap);
+  if ((mask & (1u << 0)) && (m == 1 && (d <= 3 || d == 13 || d == 14)))
+    return cap[0] ? String(cap) : String(V4_HOLIDAY_PRESETS[0].greeting);
+  if ((mask & (1u << 1)) && m == 1 && (d == 6 || d == 7)) return String(V4_HOLIDAY_PRESETS[1].greeting);
+  if ((mask & (1u << 2)) && m == 2 && d == 23) return String(V4_HOLIDAY_PRESETS[2].greeting);
+  if ((mask & (1u << 3)) && m == 3 && d == 8)  return String(V4_HOLIDAY_PRESETS[3].greeting);
+  if ((mask & (1u << 4)) && m == 5 && d == 1)  return String(V4_HOLIDAY_PRESETS[4].greeting);
+  if ((mask & (1u << 5)) && m == 5 && d == 9)  return String(V4_HOLIDAY_PRESETS[5].greeting);
+  if ((mask & (1u << 6)) && m == 6 && d == 12) return String(V4_HOLIDAY_PRESETS[6].greeting);
+  if ((mask & (1u << 7)) && m == 11 && d == 4) return String(V4_HOLIDAY_PRESETS[7].greeting);
+  if (mask & (1u << 8)) {
+    for (int i = 0; i < CAL_EVENT_MAX; i++) {
+      if (g_calEvents[i].day == d && g_calEvents[i].month == m && g_calEvents[i].title[0]) {
+        return String(g_calEvents[i].title);
+      }
+    }
+  }
+  if (mask & (1u << 9)) return String("С Новым годом!");
+  return String();
+}
+
+bool v4HolidayAutoEligible() {
+  if (!s_st) return false;
+  bool en = false;
+  {
+    V4Lock lk(s_mux);
+    en = s_st->flags.fwEn;
+  }
+  if (!en) return false;
+  tm ti{};
+  if (!localTimeNow(&ti)) return false;
+  return v4HolidayTimeAllowed(ti) && v4HolidayGreetingForDate(ti).length() > 0;
 }
