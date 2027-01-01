@@ -46,6 +46,7 @@ static bool    g_qMenu[TG_QUEUE];   // к сообщению приложить 
 static int     g_qHead = 0, g_qCount = 0;
 
 static uint32_t g_sent = 0, g_fail = 0;
+static uint32_t g_sensorsSent = 0, g_lastSensorsMs = 0;
 static uint32_t g_pollOk = 0, g_pollErr = 0;   // опрос getUpdates: удачных / с ошибкой
 static uint32_t g_recvMsg = 0, g_recvCb = 0;   // принято: текстовых команд / нажатий кнопок
 static char     g_banner[48] = "";             // что показать на экране станции
@@ -350,10 +351,17 @@ static String externalSensorsText() {
   String out;
   int shown = 0;
   int total = wsensorsCount();
+  bool hasMatchedKey = false;
+  if (c.sensorKeys.length()) {
+    for (int i = 0; i < total; i++) {
+      String k, lbl;
+      if (wsensorsInfo(i, k, lbl) && keySelected(c.sensorKeys, k)) { hasMatchedKey = true; break; }
+    }
+  }
   for (int i = 0; i < total; i++) {
     String key, label;
     if (!wsensorsInfo(i, key, label)) continue;
-    // шлём по всем датчикам: фильтр по выбранным ключам больше не применяется
+    if (hasMatchedKey && !keySelected(c.sensorKeys, key)) continue;
 
     float t = NAN, h = NAN, p = NAN;
     uint32_t age = 0;
@@ -1297,14 +1305,14 @@ static void handleCallback(const String& token, const String& chat, const String
 }
 
 static void pollUpdates(const String& token, const String& chat, bool allowCommands) {
-  // Long-polling timeout=25 с: команды приходят мгновенно, а Wi-Fi/TLS срабатывает в 2.5 раза реже
-  String url = apiUrl(token, "getUpdates") + "?timeout=25&limit=10&offset=" +
+  // Long-polling timeout=15 с: команды приходят мгновенно, а TLS-блокировка и исходящие не ждут подолгу
+  String url = apiUrl(token, "getUpdates") + "?timeout=15&limit=10&offset=" +
                String((long long)g_lastUpdate + 1);
 
   netTlsLock();
   HTTPClient http;
   http.setConnectTimeout(8000);
-  http.setTimeout(32000);
+  http.setTimeout(22000);
   http.setReuse(true);
   if (!http.begin(tlsClient(), url)) {
     tlsReset();
@@ -1483,6 +1491,7 @@ static void checkSmartAlerts(const TelegramConfig& c) {
 // ------------------------------------------------------------
 static void telegramTask(void*) {
   uint32_t lastPoll = 0, lastStatus = millis(), lastSensors = millis(), lastAlertChk = millis();
+  { Lock l(g_mux); g_lastSensorsMs = lastSensors; }
   uint32_t pollEvery = TG_POLL_MS;          // растёт при ошибках связи, чтобы не долбить сеть
 
   for (;;) {
@@ -1497,6 +1506,37 @@ static void telegramTask(void*) {
     // чат может быть ещё не задан: тогда опрашиваем команды, чтобы узнать id
     // (подсказка показывается на странице настроек), но ничего не отправляем
     if (!c.enabled || c.token.length() == 0) continue;
+
+    uint32_t now = millis();
+
+    // 0) Периодические задачи и умные алерты — ДО очереди отправки и ДО long-polling,
+    // чтобы длинный getUpdates (timeout=15 с) никогда не блокировал таймеры!
+    if (c.chat.length() > 0) {
+      if (c.statusMin > 0 && (uint32_t)(now - lastStatus) >= (uint32_t)c.statusMin * 60000UL) {
+        lastStatus = now;
+        telegramSend(statusText());
+        v4Log("TG", "Плановая сводка (раз в %d мин)", c.statusMin);
+      }
+
+      if (c.sendSensors && c.sensorMin > 0 &&
+          (uint32_t)(now - lastSensors) >= (uint32_t)c.sensorMin * 60000UL) {
+        lastSensors = now;
+        { Lock l(g_mux); g_lastSensorsMs = now; }
+        String rep = externalSensorsText();
+        if (rep.length()) {
+          telegramSend(rep);
+          { Lock l(g_mux); g_sensorsSent++; }
+          v4Log("TG", "Показания датчиков в очередь (раз в %d мин)", c.sensorMin);
+        } else {
+          v4Log("TG", "Пропуск отправки датчиков: нет свежих данных");
+        }
+      }
+
+      if ((uint32_t)(now - lastAlertChk) >= 60000UL) {
+        lastAlertChk = now;
+        checkSmartAlerts(c);
+      }
+    }
 
     // проверка бота по кнопке (getMe): работает и без чата
     if (g_checkBot) {
@@ -1537,8 +1577,6 @@ static void telegramTask(void*) {
       continue;
     }
 
-    uint32_t now = millis();
-
     // 1.5) один раз регистрируем список команд в Telegram
     if (g_needCommands) {
       g_needCommands = false;
@@ -1548,10 +1586,10 @@ static void telegramTask(void*) {
 
     // 2) опрос Telegram: кнопки (callback_query) работают всегда, текстовые команды - по галочке
     if ((c.chat.length() > 0 || c.commands) && (uint32_t)(now - lastPoll) >= pollEvery) {
-      lastPoll = now;
       uint32_t failsBefore;
       { Lock l(g_mux); failsBefore = g_fail; }
       pollUpdates(c.token, c.chat, c.commands);
+      lastPoll = millis();
       uint32_t failsAfter;
       { Lock l(g_mux); failsAfter = g_fail; }
       if (failsAfter > failsBefore) {                       // связи нет - ждём дольше
@@ -1560,27 +1598,6 @@ static void telegramTask(void*) {
       } else {
         pollEvery = TG_POLL_MS;
       }
-      continue;
-    }
-
-    // 3) периодическая сводка
-    if (c.statusMin > 0 && (uint32_t)(now - lastStatus) >= (uint32_t)c.statusMin * 60000UL) {
-      lastStatus = now;
-      telegramSend(statusText());
-    }
-
-    // 4) показания внешних датчиков
-    if (c.sendSensors && c.sensorMin > 0 &&
-        (uint32_t)(now - lastSensors) >= (uint32_t)c.sensorMin * 60000UL) {
-      lastSensors = now;
-      String rep = externalSensorsText();
-      if (rep.length()) telegramSend(rep);
-    }
-
-    // 5) умные автоматические алерты (раз в 60 с)
-    if ((uint32_t)(now - lastAlertChk) >= 60000UL) {
-      lastAlertChk = now;
-      checkSmartAlerts(c);
     }
   }
 }
@@ -1649,6 +1666,13 @@ String telegramStatus() {
   s += " Отправлено: " + String(g_sent) + ", ошибок: " + String(g_fail);
   s += " Опрос команд: удачно " + String(g_pollOk) + ", ошибок " + String(g_pollErr) + ".";
   s += " Принято: команд " + String(g_recvMsg) + ", нажатий кнопок " + String(g_recvCb) + ".";
+  if (g_cfg.sendSensors && g_cfg.sensorMin > 0) {
+    uint32_t periodMs = (uint32_t)g_cfg.sensorMin * 60000UL;
+    uint32_t elapsed = (uint32_t)(millis() - g_lastSensorsMs);
+    uint32_t remMin = elapsed >= periodMs ? 0 : (periodMs - elapsed + 59999UL) / 60000UL;
+    s += " Датчики (раз в " + String(g_cfg.sensorMin) + " мин): отправлено " +
+         String(g_sensorsSent) + ", след. через " + String(remMin) + " мин.";
+  }
   if (g_qCount > 0) s += ", в очереди: " + String(g_qCount);
   if (g_botName.length()) s += ". Бот: " + g_botName;
   if (g_lastCode) s += ". Последний ответ: HTTP " + String(g_lastCode);
@@ -1783,7 +1807,7 @@ static String buildPage(const String& notice, bool isErr) {
   if (!c.enabled) h += "<p class=\"hint\">Выключено.</p>";
   else if (c.token.length() == 0 || c.chat.length() == 0)
     h += "<p class=\"hint\">Заполните токен и ID чата — без них отправка не работает.</p>";
-  else h += "<p class=\"hint\">Станция опрашивает команды раз в 5 секунд.</p>";
+  else h += "<p class=\"hint\">Станция принимает команды в реальном времени (long-polling).</p>";
   h += "<p class=\"hint\">Проверочное сообщение уходит в очередь: если ошибка — она появится здесь "
        "через несколько секунд после обновления страницы.</p></div>";
   h += "</div><script>(function(){var cs=document.querySelectorAll('.card,fieldset');for(var i=0;i<cs.length;i++){var c=cs[i];if(!c.querySelector('input,select,textarea'))continue;var b=document.createElement('button');b.type='submit';b.textContent='Сохранить';b.style.cssText='width:auto;margin-top:10px;padding:5px 12px;font-size:12px;border-radius:6px;border:0;background:#2b6cb0;color:#fff;cursor:pointer';b.onclick=function(ev){var fr=this.closest('form');if(fr&&!fr.id){ev.preventDefault();fr.submit();}};c.appendChild(b);}})();</script></body></html>";
